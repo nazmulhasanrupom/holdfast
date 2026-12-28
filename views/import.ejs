@@ -1,0 +1,95 @@
+<%- include('partials/head') %>
+<div class="page-header">
+  <h1><%= title %></h1>
+</div>
+<% if (error) { %><p class="notice notice-error" role="alert"><%= error %><% if (noDrive && error === noDriveText) { %> <a href="/servers">Go to your servers</a>.<% } %></p><% } %>
+<section class="card">
+  <h2>Upload a backup file</h2>
+  <noscript><p class="notice">Uploading needs JavaScript. Turn it on and reload this page.</p></noscript>
+  <form data-upload data-no-disable hidden>
+    <div class="field">
+      <label for="file">Backup file (.tar.gz or .tar.gz.age)</label>
+      <input id="file" type="file" accept=".tar.gz,.age,application/gzip" required>
+    </div>
+    <div class="field">
+      <progress class="meter" max="1" value="0" aria-label="Upload progress" hidden></progress>
+      <p class="hint" role="status" data-upload-text></p>
+    </div>
+    <button class="button button-primary" type="submit">Upload</button>
+  </form>
+</section>
+
+<section class="card">
+  <h2>Find backups in Google Drive</h2>
+  <form method="post" action="/import/search">
+    <div class="field">
+      <label for="link">Google Drive folder link</label>
+      <input id="link" name="link" value="<%= link %>" autocapitalize="none" spellcheck="false" aria-describedby="link-hint">
+      <p class="hint" id="link-hint">Leave empty to find all backups that this app made.</p>
+    </div>
+    <% if (noDrive) { %><p class="hint">No Google Drive is connected. Connect it on a server's Backups page first: <a href="/servers">your servers</a>.</p><% } %>
+    <button class="button button-secondary" type="submit">Find backups</button>
+  </form>
+</section>
+
+<% if (poll.text || rows.length || search.error) { %>
+<section class="card">
+  <h2>Found backups</h2>
+  <% if (poll.text) { %>
+  <p class="notice" role="status" data-poll="/import/state" data-state="<%= poll.state %>"><span data-poll-text><%= poll.text %></span></p>
+  <% } %>
+  <% if (search.error) { %><p class="notice notice-error" role="alert"><%= search.error %></p><% } %>
+  <% if (rows.length) { %>
+  <form id="remove-form" method="post" action="/import/remove"></form>
+  <% for (const row of rows) { %><% if (row.state === 'locked') { %>
+  <form id="unlock-<%= row.key %>" method="post" action="/import/unlock"><input type="hidden" name="key" value="<%= row.key %>"></form>
+  <% } } %>
+  <form method="post" action="/import/add">
+    <div class="table-wrap">
+      <table class="backups found" role="table">
+        <thead role="rowgroup"><tr role="row"><th role="columnheader">Pick</th><th role="columnheader">Date</th><th role="columnheader">Server</th><th role="columnheader">Size</th><th role="columnheader">Folder</th><th role="columnheader">Belongs to</th></tr></thead>
+        <tbody role="rowgroup">
+        <% for (const row of rows) { %>
+          <% const at = row.createdAt ? new Date(row.createdAt).toISOString() : null; %>
+          <tr role="row">
+            <td role="cell" class="state"><% if (row.state === 'ready') { %><input type="checkbox" name="pick" value="<%= row.key %>" aria-label="Import <%= row.fileName %>"><% } %></td>
+            <td role="cell" class="date"><% if (at) { %><time datetime="<%= at %>"><%= at.slice(0, 16).replace('T', ' ') %> UTC</time><% } else { %><%= row.fileName %><% } %></td>
+            <td role="cell" class="how" data-label="Server"><%= row.server?.name ?? row.serverName %><% if (row.server?.host) { %> <span class="note"><%= row.server.host %></span><% } %><br><span class="note"><%= row.fileName %></span></td>
+            <td role="cell" class="size" data-label="Size"><%= bytes(row.size) %></td>
+            <td role="cell" class="place" data-label="Folder"><%= row.folder %></td>
+            <td role="cell" class="detail">
+              <% if (row.state === 'reading') { %>
+                Reading the file…
+              <% } else if (row.state === 'locked') { %>
+                <p class="note">Locked</p>
+                <div class="field">
+                  <label for="password-<%= row.key %>">Password of this backup</label>
+                  <input id="password-<%= row.key %>" name="password" type="password" form="unlock-<%= row.key %>" autocomplete="off" maxlength="1000" required>
+                </div>
+                <button class="button button-secondary" type="submit" form="unlock-<%= row.key %>">Unlock</button>
+              <% } else if (row.state === 'error') { %>
+                <span class="status status-error"><%= row.error %></span>
+              <% } else { %>
+                <% if (row.locked) { %><p class="note">Locked</p><% } %>
+                <% if (row.already) { %><p class="note">Already in the list</p><% } %>
+                <select name="server-<%= row.key %>" aria-label="Belongs to">
+                  <option value="">Choose a server</option>
+                  <% for (const server of servers) { %><option value="<%= server.id %>"<% if (row.match.serverId === server.id) { %> selected<% } %>><%= server.name %></option><% } %>
+                </select>
+                <p class="hint"><%= row.match.reason %><% if (row.match.kind === 'unknown') { %> <a href="<%= row.addLink %>">Add this server</a><% } %></p>
+              <% } %>
+              <% if (row.state !== 'reading') { %><button class="button button-secondary" type="submit" form="remove-form" name="remove" value="<%= row.key %>">Remove</button><% } %>
+            </td>
+          </tr>
+        <% } %>
+        </tbody>
+      </table>
+    </div>
+    <div class="actions">
+      <button class="button button-primary" type="submit">Import</button>
+    </div>
+  </form>
+  <% } %>
+</section>
+<% } %>
+<%- include('partials/foot') %>

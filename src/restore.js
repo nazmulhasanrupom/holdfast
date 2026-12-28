@@ -1,0 +1,508 @@
+// The restore engine: send the archive to the server, check it there, then put it back.
+import { AgeError } from './age.js';
+import { MissingError, RESTORING, candidatesOf, cleanFolder, readReport, savedSettings } from './backup.js';
+import { newBackupMarker } from './backup-script.js';
+import { GoogleError } from './google.js';
+import { isDatabase, planItems, planRestore } from './restore-plan.js';
+import {
+  PREPARE,
+  applyScript,
+  isSystemFolder,
+  liveScript,
+  parseLive,
+  receiveScript,
+  removeScript,
+  verifyScript,
+} from './restore-script.js';
+import { SshError, asRoot, connect, detectSudo, run, stream, sudoPassword } from './ssh.js';
+
+const MAX_RUN_MS = 24 * 60 * 60 * 1000;
+// Room that must stay free on the server after the archive arrived.
+const RESERVE = 100 * 1024 * 1024;
+
+export const BACKUP_RUNNING = 'A backup of this server is running. Wait for it to finish.';
+export const NOTHING_TICKED = 'Tick at least one thing to restore.';
+const RESTARTED = 'The app restarted during this restore. Check the server.';
+const UNCHANGED = 'Nothing was changed on the server.';
+const APPLY_LOST =
+  'The connection was lost while restoring. The restore may have finished or not. Check the server.';
+
+class RestoreError extends Error {}
+/** Its message says already that nothing was changed. */
+class SafetyError extends RestoreError {}
+
+const dumpOf = ({ name, image }) =>
+  `${/mysql|mariadb|percona/i.test(image) ? 'mysql' : 'postgres'}:docker:${name}`;
+
+/** The volumes of a safety backup that no container was running on, so their copy is whole. */
+function coldVolumes(backup, volumes) {
+  if (backup.trigger !== 'safety' || !backup.manifest) return [];
+  const { containers = [] } = JSON.parse(backup.manifest);
+  const busy = new Set(containers.filter((c) => c.running).flatMap((c) => c.volumes ?? []));
+  return volumes.map((v) => v.name).filter((name) => !busy.has(name));
+}
+
+/** What a restore is going to overwrite, as a selection for a backup. A new folder overwrites nothing. */
+function overwritten(order, manifest, live) {
+  // In a smart restore only these go in place: the old /etc of another machine goes aside.
+  const folders =
+    order.mode === 'smart'
+      ? order.plan.steps.filter((step) => step.kind === 'folders').flatMap((step) => step.folders)
+      : order.folders;
+  const volumes = new Set(order.volumes.map((volume) => volume.name));
+  const databases = new Set(order.databases);
+  const runningOn = (volume) => live?.containers.filter((c) => c.running && c.volumes.includes(volume)) ?? [];
+  const dumpUsers = (volume) => {
+    const users = runningOn(volume).filter((c) => isDatabase(c.image));
+    for (const user of users) databases.add(dumpOf(user));
+    return users.length > 0;
+  };
+  // A copy of the files of a running database is worth nothing: it is dumped instead.
+  for (const volume of order.cold) if (dumpUsers(volume)) volumes.delete(volume);
+
+  for (const step of order.plan?.steps ?? []) {
+    if (step.kind !== 'database' || !step.project) continue;
+    const [kind, , ...rest] = step.id.split(':');
+    const name = rest.join(':');
+    const box =
+      live.containers.find((c) => c.project === step.project && c.service === step.service) ??
+      live.containers.find((c) => c.name === name);
+    if (box) {
+      databases.add(`${kind}:docker:${box.name}`);
+      continue;
+    }
+    // The container is not there yet. It will start on the volume it used before and replace its data.
+    for (const volume of manifest?.containers?.find((c) => c.name === name)?.volumes ?? []) {
+      if (!live.volumes.includes(volume)) continue;
+      if (runningOn(volume).length) dumpUsers(volume);
+      else volumes.add(volume);
+    }
+  }
+  return {
+    folders: [...new Set(folders.flatMap((folder) => [folder.name, folder.path]))],
+    volumes: [...volumes],
+    databases: [...databases],
+  };
+}
+
+/**
+ * What can be chosen from a backup: {folders:[{name,path}], volumes:[{name,path}], databases:[ids]}.
+ * An older backup did not record it, so the saved selection is the best guess.
+ */
+export function restorableItems(db, backup) {
+  if (backup.contents) return { ...JSON.parse(backup.contents), guessed: false };
+  const server = db.prepare('SELECT * FROM servers WHERE id = ?').get(backup.server_id);
+  const selection = savedSettings(db, server.id).selection ?? { folders: [], volumes: [], databases: [] };
+  const found = new Map(candidatesOf(server).volumes.map((v) => [v.name, v.path]));
+  return {
+    folders: selection.folders.map((name) => ({ name, path: name })),
+    // Where the volume was is searched for in the archive; discovery may know it too.
+    volumes: selection.volumes.map((name) => ({ name, path: found.get(name) ?? null })),
+    databases: selection.databases,
+    guessed: true,
+  };
+}
+
+/** Checks the target of a restore into a new folder. Returns { path } or { error }. */
+export function cleanTarget(text) {
+  const value = String(text ?? '').trim();
+  if (value === '/') return { error: 'Choose a folder that is not a system folder.' };
+  const { path, error } = cleanFolder(value);
+  if (error) return { error };
+  return isSystemFolder(path) ? { error: 'Choose a folder that is not a system folder.' } : { path };
+}
+
+export function createRestores(context) {
+  const { db, crypto, google, backups } = context;
+  const jobs = new Map(); // serverId -> job
+  const checks = new Map(); // serverId -> {seq, running, live, error, at, done}
+  let checked = 0;
+  let closed = false;
+
+  db.prepare("UPDATE restores SET state = 'failed', error = ?, finished_at = ? WHERE state IN ('queued', 'running')").run(
+    RESTARTED,
+    Date.now(),
+  );
+
+  const hostKeyOf = (server) => (key) =>
+    db.prepare('UPDATE servers SET host_key = ? WHERE id = ? AND host_key IS NULL').run(key, server.id);
+
+  /** What the server is like now. Reads only. */
+  async function readLive(conn, access) {
+    const marker = newBackupMarker();
+    const result = await run(conn, asRoot(access, liveScript(marker), sudoPassword(conn)), {
+      timeoutMs: 120_000,
+      maxBytes: 4 * 1024 * 1024,
+    });
+    const live = parseLive(result.stdout, marker, access);
+    if (!live) throw new RestoreError('The server could not be checked. Try again.');
+    return live;
+  }
+
+  /** Looks at the server in the background, for the plan on the restore page. */
+  function startCheck(serverId) {
+    const server = db.prepare('SELECT * FROM servers WHERE id = ?').get(serverId);
+    if (closed || !server || checks.get(server.id)?.running) return;
+    const check = { seq: (checked += 1), running: true, live: null, error: null };
+    checks.set(server.id, check);
+    check.done = (async () => {
+      let conn = null;
+      try {
+        conn = await connect(server, { crypto, onHostKey: hostKeyOf(server) });
+        check.live = await readLive(conn, await detectSudo(conn, server));
+      } catch (error) {
+        check.error = closed ? RESTARTED : explain(error);
+      } finally {
+        conn?.end();
+        check.running = false;
+        check.at = Date.now();
+      }
+    })();
+  }
+
+  /**
+   * Never throws: returns { id } or { error }. from is the server that the backup belongs to;
+   * only "smart" may put it on another one.
+   */
+  function startRestore(serverId, backupId, { items = {}, mode, targetFolder, from = serverId, safety = false } = {}) {
+    if (closed) return { error: 'The app is stopping.' };
+    const server = db.prepare('SELECT * FROM servers WHERE id = ?').get(serverId);
+    if (!server) return { error: 'This server no longer exists.' };
+    const backup = db
+      .prepare("SELECT * FROM backups WHERE id = ? AND server_id = ? AND state IN ('done', 'partial')")
+      .get(backupId, mode === 'smart' ? from : server.id);
+    if (!backup) return { error: 'This backup cannot be restored.' };
+    if (context.retention.deleting(backup.id)) return { error: 'This backup is being deleted.' };
+    if (jobs.has(server.id)) return { error: RESTORING };
+    if (backups.running(server.id)) return { error: BACKUP_RUNNING };
+    if (!['inplace', 'folder', 'smart'].includes(mode)) return { error: 'Choose where to restore to.' };
+
+    const offered = restorableItems(db, backup);
+    const chosen = {};
+    if (mode === 'smart') items = { folders: offered.folders.map((f) => f.name), volumes: offered.volumes.map((v) => v.name), databases: offered.databases };
+    for (const [kind, key] of [['folders', 'name'], ['volumes', 'name'], ['databases', null]]) {
+      const wanted = new Set(items[kind] ?? []);
+      chosen[kind] = offered[kind].filter((item) => wanted.has(key ? item[key] : item));
+      if (chosen[kind].length !== wanted.size) {
+        return { error: 'An item in the form is not in this backup. Reload the page and try again.' };
+      }
+    }
+    if (!(chosen.folders.length + chosen.volumes.length + chosen.databases.length)) return { error: NOTHING_TICKED };
+    let target = null;
+    if (mode === 'folder') {
+      const { path, error } = cleanTarget(targetFolder);
+      if (error) return { error };
+      target = path;
+    }
+
+    const id = Number(
+      db
+        .prepare(
+          `INSERT INTO restores (server_id, backup_id, backup_name, mode, target_folder, items, state, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, 'queued', ?)`,
+        )
+        .run(server.id, backup.id, backup.file_name, mode, target, JSON.stringify(chosen), Date.now()).lastInsertRowid,
+    );
+    let done;
+    const job = {
+      id,
+      serverId: server.id,
+      bytes: 0,
+      phase: mode === 'smart' ? 'check' : safety && mode === 'inplace' ? 'safety' : 'send',
+      step: null,
+      reason: null,
+      stop: null,
+      done: new Promise((resolve) => (done = resolve)),
+    };
+    jobs.set(server.id, job);
+    runJob(job, server, backup, { mode, target, safety: safety && mode !== 'folder', ...chosen })
+      .catch((error) => console.error(`Restore ${id} stopped: ${error.message}`))
+      .finally(() => {
+        if (jobs.get(job.serverId) === job) jobs.delete(job.serverId);
+        done();
+      });
+    return { id };
+  }
+
+  const check = (job) => {
+    if (job.reason) throw new RestoreError(job.reason);
+  };
+
+  function abort(job, reason) {
+    if (job.reason) return;
+    job.reason = reason;
+    job.stop?.();
+  }
+
+  /** Runs a script and returns its report and exit code. */
+  async function report(job, conn, command, problems, keep) {
+    const step = (text) => (job.step = text);
+    const marker = newBackupMarker();
+    const remote = await stream(conn, command(marker));
+    if (keep) job.stop = () => remote.abort();
+    const result = readReport(remote.stdout.stderr, marker, problems, { step });
+    remote.stdout.resume();
+    const { code } = await remote.exit;
+    return { ...result, code };
+  }
+
+  /** Writes the source into the stdin of the receive script, no faster than it is taken. */
+  async function send(job, conn, dir, size, source) {
+    const remote = await stream(conn, receiveScript(dir, size), { keepStdin: true });
+    const channel = remote.stdin;
+    let wake = null;
+    let ended = false;
+    const resume = () => wake?.();
+    const over = () => {
+      ended = true;
+      resume();
+      // Nothing more will be taken, so a download must not go on.
+      source.destroy();
+    };
+    channel.on('drain', resume);
+    remote.exit.then(over, over);
+    channel.resume();
+    job.stop = () => {
+      source.destroy(new Error('stopped'));
+      channel.end();
+      over();
+    };
+    try {
+      for await (const chunk of source) {
+        if (ended || job.reason) break;
+        job.bytes += chunk.length;
+        if (!channel.write(chunk)) {
+          await new Promise((resolve) => {
+            wake = resolve;
+            if (ended) resolve();
+          });
+          wake = null;
+        }
+      }
+    } catch (error) {
+      if (job.reason) {
+        channel.end();
+        throw new RestoreError(job.reason);
+      }
+      // When the server side ended first, its own answer below says why.
+      if (!ended) {
+        channel.end();
+        if (error instanceof GoogleError || error instanceof AgeError) throw error;
+        throw new RestoreError('The backup could not be read completely. Try again.');
+      }
+    }
+    channel.end();
+    const { code } = await remote.exit;
+    check(job);
+    if (code !== 0) {
+      throw new RestoreError(
+        job.bytes === size
+          ? 'The backup could not be written on the server.'
+          : 'The backup did not arrive whole on the server.',
+      );
+    }
+  }
+
+  async function removeTemp(conn, server, access, dir) {
+    const attempt = async (on) => (await run(on, asRoot(access, removeScript(dir), sudoPassword(on)))).code === 0;
+    try {
+      if (await attempt(conn)) return true;
+    } catch {
+      // The connection is gone: try a new one.
+    }
+    if (closed) return false;
+    let again = null;
+    try {
+      again = await connect(server, { crypto });
+      return await attempt(again);
+    } catch {
+      return false;
+    } finally {
+      again?.end();
+    }
+  }
+
+  /** Saves what will be overwritten, and keeps the restore from going on when that fails. */
+  async function saveFirst(job, server, selection, notes) {
+    job.phase = 'safety';
+    job.stop = () => backups.abort(server.id, job.reason);
+    const empty = !(selection.folders.length + selection.volumes.length + selection.databases.length);
+    const saved = empty ? { nothing: true } : await backups.safetyBackup(server.id, selection);
+    check(job);
+    if (saved.error) {
+      throw new SafetyError(
+        `The safety backup did not work, so nothing was restored: ${saved.error.replace(/\.$/, '')}. You can untick it and try again.`,
+      );
+    }
+    if (saved.nothing) return void notes.push('Nothing to save first.');
+    db.prepare('UPDATE restores SET safety_backup_id = ? WHERE id = ?').run(saved.id, job.id);
+    await context.retention
+      .afterSafety(server.id)
+      .catch((error) => console.error(`Old safety backups of server ${server.id} were not deleted: ${error.message}`));
+    check(job);
+  }
+
+  async function runJob(job, server, backup, order) {
+    const problems = [];
+    const notes = [];
+    let conn = null;
+    let source = null;
+    let access = null;
+    let dir = null;
+    let timer = null;
+    let failure = null;
+    let state = 'failed';
+    const { safety } = order;
+    try {
+      db.prepare("UPDATE restores SET state = 'running', started_at = ? WHERE id = ?").run(Date.now(), job.id);
+      timer = setTimeout(() => abort(job, 'The restore ran longer than 24 hours and was stopped.'), MAX_RUN_MS);
+      timer.unref();
+      conn = await connect(server, { crypto, onHostKey: hostKeyOf(server) });
+      job.stop = () => conn.end();
+      check(job);
+      access = await detectSudo(conn, server);
+      check(job);
+      let live = null;
+      const manifest = backup.manifest ? JSON.parse(backup.manifest) : null;
+      if (order.mode === 'smart' || (safety && coldVolumes(backup, order.volumes).length)) {
+        live = await readLive(conn, access);
+        check(job);
+      }
+      if (order.mode === 'smart') {
+        const stamp = `${new Date().toISOString().slice(0, 19).replace('T', '-').replaceAll(':', '')}-${job.id}`;
+        const plan = planRestore(manifest, order, live, { side: `/var/restore-${stamp}` });
+        problems.push(...plan.problems);
+        notes.push(...plan.warnings, ...plan.notes);
+        order = { mode: 'smart', plan, stamp, ...planItems(plan) };
+        if (!(order.folders.length + order.volumes.length + order.databases.length)) {
+          throw new RestoreError(['Nothing can be restored on this server.', ...plan.warnings].join(' '));
+        }
+      }
+      order.cold = coldVolumes(backup, order.volumes);
+      if (safety) {
+        // It can take long, and it uses a connection of its own.
+        conn.end();
+        await saveFirst(job, server, overwritten(order, manifest, live), notes);
+        conn = await connect(server, { crypto });
+        job.stop = () => conn.end();
+        check(job);
+      }
+      job.phase = 'send';
+      order.login = server.username;
+      source = await backups.openPlain(backup);
+      const size = backup.locked ? backup.plain_size : backup.size;
+      // Until it is read, a failing source must not crash the app.
+      source.on('error', () => {});
+      check(job);
+
+      const prepared = await run(conn, PREPARE);
+      const [made, free] = prepared.stdout.trim().split('\n');
+      if (prepared.code !== 0 || !made) throw new RestoreError('Could not make a temporary folder in /var/tmp on the server.');
+      dir = made;
+      check(job);
+      if (Number(free) * 1024 < size + RESERVE) {
+        const need = Math.ceil((size + RESERVE) / 1024 / 1024);
+        throw new RestoreError(`There is not enough free space in /var/tmp on the server. ${need} MB are needed.`);
+      }
+      await send(job, conn, dir, size, source);
+
+      const verified = await report(
+        job,
+        conn,
+        (marker) => verifyScript(dir, size, order, marker),
+        problems,
+        true,
+      );
+      check(job);
+      if (verified.refused) throw new RestoreError(verified.refused);
+      if (!verified.complete) throw new RestoreError('The backup could not be checked on the server.');
+
+      // From here on the script runs to its end by itself, and removes the folder.
+      job.phase = 'apply';
+      job.stop = () => conn.end();
+      let applied;
+      try {
+        applied = await report(
+          job,
+          conn,
+          (marker) => asRoot(access, applyScript(dir, order, marker), sudoPassword(conn)),
+          problems,
+          false,
+        );
+      } catch (error) {
+        if (!(error instanceof SshError)) throw error;
+        throw new RestoreError(APPLY_LOST);
+      }
+      if (applied.refused) {
+        failure = applied.refused;
+      } else if (!applied.complete) {
+        failure = 'The restore did not finish on the server. Check the server.';
+      } else if (applied.nothing) {
+        failure = 'Nothing was restored.';
+      } else {
+        state = problems.length ? 'partial' : 'done';
+      }
+    } catch (error) {
+      const why = job.reason ?? explain(error);
+      if (job.phase === 'apply') {
+        failure = job.reason ? `${job.reason} Check the server.` : why;
+      } else {
+        failure = error instanceof SafetyError && !job.reason ? why : `${why} ${UNCHANGED}`;
+        if (dir && !(await removeTemp(conn, server, access, dir))) {
+          failure += ` A temporary folder may be left on the server: ${dir}`;
+        }
+      }
+    } finally {
+      clearTimeout(timer);
+      source?.destroy();
+      conn?.end();
+    }
+    if (closed) return;
+    db.prepare('UPDATE restores SET state = ?, problems = ?, notes = ?, error = ?, finished_at = ? WHERE id = ?').run(
+      state,
+      problems.length ? problems.join('\n') : null,
+      notes.length ? notes.join('\n') : null,
+      failure,
+      Date.now(),
+      job.id,
+    );
+  }
+
+  function explain(error) {
+    const known = [RestoreError, SshError, GoogleError, AgeError, MissingError];
+    if (known.some((kind) => error instanceof kind)) return error.message;
+    console.error(`A restore failed: ${error.message}`);
+    return 'The restore failed. Check the container log.';
+  }
+
+  /** Stops a restore that is still sending. One that is applying goes on by itself on the server. */
+  async function removeServer(serverId) {
+    checks.delete(serverId);
+    const job = jobs.get(serverId);
+    if (!job) return;
+    abort(job, 'The server was deleted.');
+    await Promise.race([job.done, new Promise((resolve) => setTimeout(resolve, 5000).unref())]);
+  }
+
+  function close() {
+    if (closed) return;
+    closed = true;
+    for (const job of [...jobs.values()]) abort(job, RESTARTED);
+  }
+
+  return {
+    startRestore,
+    startCheck,
+    /** {seq, running, live, error, at, done} of the last look at this server, or null. */
+    checkOf: (serverId) => checks.get(serverId) ?? null,
+    removeServer,
+    close,
+    running: (serverId) => jobs.has(serverId),
+    /** {phase: 'check' | 'safety' | 'send' | 'apply', step, bytes}, or null when the server has no restore. */
+    progress: (serverId) => {
+      const job = jobs.get(serverId);
+      return job ? { phase: job.phase, step: job.step, bytes: job.bytes } : null;
+    },
+    wait: (serverId) => jobs.get(serverId)?.done ?? Promise.resolve(),
+  };
+}

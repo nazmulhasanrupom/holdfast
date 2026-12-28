@@ -1,0 +1,99 @@
+<%- include('../partials/head') %>
+<%- include('header') %>
+<% if (busy) { %>
+<p class="notice" role="status" data-poll="/servers/<%= server.id %>/state" data-state="<%= server.info_state %>">Reading server information…</p>
+<% } %>
+<% if (server.info_state === 'error') { %>
+<p class="notice notice-error" role="alert"><%= server.info_error %></p>
+<% } %>
+<% if (info && info.access === 'none') { %>
+<p class="notice">This user cannot act as root, so some information and backups may be incomplete.</p>
+<% } %>
+
+<% const facts = [
+  ['OS', info?.os.name],
+  ['Kernel', info?.kernel && [info.kernel, info.arch].filter(Boolean).join(' ')],
+  ['CPU', info && [info.cpu.model, info.cpu.cores && `${info.cpu.cores} ${info.cpu.cores === 1 ? 'core' : 'cores'}`].filter(Boolean).join(', ')],
+  ['Uptime', info && info.uptimeSeconds !== null && duration(info.uptimeSeconds)],
+  ['IP addresses', info?.ips.join(', ')],
+  ['Timezone', info?.timezone],
+  ['Access', info && access[info.access]],
+  ['SSH fingerprint', sshFingerprint],
+].filter(([, value]) => value); %>
+<% if (facts.length) { %>
+<section class="card">
+  <h2>Server</h2>
+  <dl class="facts">
+<% for (const [label, value] of facts) { %>
+    <dt><%= label %></dt><dd><%= value %></dd>
+<% } %>
+  </dl>
+</section>
+<% } %>
+
+<% if (info) { %>
+<% const meters = [
+  ...(info.memory ? [['Memory', info.memory]] : []),
+  ...(info.swap ? [['Swap', info.swap]] : []),
+]; %>
+<% if (meters.length) { %>
+<section class="card">
+  <h2>Memory</h2>
+<% for (const [label, usage] of meters) { const share = percent(usage.usedKb, usage.totalKb); %>
+  <div class="usage">
+    <p class="mono"><%= label %>: <%= size(usage.usedKb) %> of <%= size(usage.totalKb) %> used (<%= share %>%)</p>
+    <progress class="meter<%= share >= 90 ? ' meter-high' : '' %>" max="100" value="<%= share %>" aria-label="<%= label %> used"></progress>
+  </div>
+<% } %>
+</section>
+<% } %>
+
+<% if (info.disks.length) { %>
+<section class="card">
+  <h2>Disks</h2>
+<% for (const disk of info.disks) { const share = percent(disk.usedKb, disk.sizeKb); %>
+  <div class="usage">
+    <p class="mono"><%= disk.mount %>: <%= size(disk.usedKb) %> of <%= size(disk.sizeKb) %> used (<%= share %>%)</p>
+    <progress class="meter<%= share >= 90 ? ' meter-high' : '' %>" max="100" value="<%= share %>" aria-label="Disk <%= disk.mount %> used"></progress>
+  </div>
+<% } %>
+</section>
+<% } %>
+
+<% const tables = [
+  ['Listening ports', ['Port', 'Address', 'Program'], info.ports.map((p) => [p.port, p.address, p.process ?? 'Unknown'])],
+  ['Containers', ['Name', 'Image', 'State', 'Ports'], info.containers.map((c) => [c.name, c.image, c.state, c.ports])],
+  ['Docker volumes', ['Name', 'Folder'], info.volumes.map((v) => [v.name, v.path])],
+  ['Websites', ['Name', 'Web server'], info.sites.map((s) => [s.name, s.server === 'nginx' ? 'nginx' : 'Apache'])],
+  ['Databases', ['Type', 'Runs on'], info.candidates.databases.map((d) => [d.kind === 'mysql' ? 'MySQL or MariaDB' : 'PostgreSQL', d.where === 'host' ? 'The server' : `Container ${d.container}`])],
+]; %>
+<% for (const [heading, columns, rows] of tables) { if (!rows.length) continue; %>
+<section class="card">
+  <h2><%= heading %></h2>
+  <div class="table-wrap">
+    <table>
+      <thead><tr><% for (const column of columns) { %><th><%= column %></th><% } %></tr></thead>
+      <tbody>
+<% for (const row of rows) { %>
+        <tr><% for (const cell of row) { %><td class="mono"><%= cell %></td><% } %></tr>
+<% } %>
+      </tbody>
+    </table>
+  </div>
+</section>
+<% } %>
+
+<% if (info.services.length) { %>
+<section class="card">
+  <details>
+    <summary>Running services (<%= info.services.length %>)</summary>
+    <ul class="columns mono">
+<% for (const service of info.services) { %>
+      <li><%= service %></li>
+<% } %>
+    </ul>
+  </details>
+</section>
+<% } %>
+<% } %>
+<%- include('../partials/foot') %>

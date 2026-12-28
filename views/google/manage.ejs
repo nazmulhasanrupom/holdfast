@@ -1,0 +1,78 @@
+<%- include('../partials/head') %>
+<%- include('../servers/header') %>
+<% if (error) { %><p class="notice notice-error" role="alert"><%= error %></p><% } %>
+
+<section class="card">
+  <h2>1. Google app</h2>
+  <p>Saved once for all servers.</p>
+  <% if (urlProblem) { %>
+    <p class="notice notice-error">Google only accepts an https domain name, or localhost. Change the App URL in <a href="/settings">Settings</a>.</p>
+  <% } %>
+  <label for="redirect-uri">Redirect URI</label>
+  <div class="copy-field">
+    <code id="redirect-uri"><%= redirectUri %></code>
+    <button class="button button-secondary" type="button" data-copy="#redirect-uri">Copy</button>
+  </div>
+  <details class="howto">
+    <summary>How to get a client ID and secret</summary>
+    <ol>
+      <li>Open <a href="https://console.cloud.google.com/" rel="noreferrer noopener" target="_blank">Google Cloud Console</a> and create a project.</li>
+      <li>Enable the Google Drive API.</li>
+      <li>Set up the consent screen as External and publish it. In "Testing" mode Google ends access after 7 days, and only listed test users can connect.</li>
+      <li>Create an OAuth client of type Web application.</li>
+      <li>Paste the redirect URI above into it, then copy the client ID and secret here.</li>
+    </ol>
+  </details>
+  <form method="post" action="/servers/<%= server.id %>/google/app">
+    <div class="field">
+      <label for="client_id">Client ID</label>
+      <input id="client_id" name="client_id" value="<%= clientId %>" autocomplete="off" spellcheck="false" required>
+    </div>
+    <div class="field">
+      <label for="client_secret">Client secret</label>
+      <input id="client_secret" name="client_secret" type="password" autocomplete="new-password"<% if (configured) { %> aria-describedby="secret-hint"<% } else { %> required<% } %>>
+      <% if (configured) { %><p class="hint" id="secret-hint">Saved. Leave blank to keep it.</p><% } %>
+    </div>
+    <% if (connected) { %>
+      <div class="field">
+        <label class="choice"><input type="checkbox" name="confirm" value="1">If I change the client ID, end the current Drive connections (<%= connected %>).</label>
+      </div>
+    <% } %>
+    <button class="button button-primary" type="submit">Save</button>
+  </form>
+</section>
+
+<section class="card">
+  <h2>2. Connect link</h2>
+  <p>Open it yourself or send it to your client. It works one time and ends in 7 days.</p>
+  <% if (link) { %>
+    <div class="copy-field">
+      <code id="connect-link"><%= link.url %></code>
+      <button class="button button-secondary" type="button" data-copy="#connect-link">Copy</button>
+    </div>
+    <p class="hint">Ends on <%= link.expires %> (UTC). A new link cancels this one.</p>
+  <% } %>
+  <form method="post" action="/servers/<%= server.id %>/google/link">
+    <button class="button button-primary" type="submit"<% if (!configured) { %> disabled<% } %>>Generate Google link</button>
+  </form>
+  <% if (!configured) { %><p class="hint">Save the Google app first.</p><% } %>
+</section>
+
+<section class="card">
+  <h2>3. Status</h2>
+  <% if (!drive) { %>
+    <p><span class="status">Not connected</span></p>
+  <% } else { %>
+    <% if (drive.state === 'connected') { %>
+      <p><span class="status status-ok">Connected</span> as <%= drive.account_email %></p>
+      <p>Folder: <a href="https://drive.google.com/drive/folders/<%= encodeURIComponent(drive.folder_id) %>" rel="noreferrer noopener" target="_blank"><%= drive.folder_name %></a></p>
+    <% } else { %>
+      <p><span class="status status-error">Expired</span> <%= drive.account_email %></p>
+      <p><%= drive.error %></p>
+    <% } %>
+    <form method="post" action="/servers/<%= server.id %>/google/disconnect" data-confirm="Disconnect Google Drive from <%= server.name %>? Files already in Drive stay there.">
+      <button class="button button-danger" type="submit">Disconnect</button>
+    </form>
+  <% } %>
+</section>
+<%- include('../partials/foot') %>

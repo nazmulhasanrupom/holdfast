@@ -1,0 +1,8 @@
+<%- include('../partials/head') %>
+<section class="card empty">
+  <h1><%= title %></h1>
+  <p><%= message %></p>
+  <% if (retry) { %><a class="button button-primary" href="<%= retry %>">Try again</a><% } %>
+  <% if (back) { %><a class="button button-secondary" href="<%= back %>">Back to the server</a><% } %>
+</section>
+<%- include('../partials/foot') %>

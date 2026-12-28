@@ -1,0 +1,17 @@
+services:
+  server-manager:
+    build: .
+    container_name: server-manager
+    ports:
+      - "8080:8080"
+    volumes:
+      - server-manager-data:/data
+    restart: unless-stopped
+    init: true
+    security_opt:
+      - no-new-privileges:true
+    stop_grace_period: 15s
+
+volumes:
+  server-manager-data:
+    name: server-manager-data

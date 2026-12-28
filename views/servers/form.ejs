@@ -1,0 +1,69 @@
+<%- include('../partials/head') %>
+<div class="page-header">
+  <h1><%= title %></h1>
+</div>
+<% if (error) { %><p class="notice notice-error" role="alert"><%= error %></p><% } %>
+<% const keep = server ? ' Leave blank to keep the saved one.' : ''; %>
+<section class="card">
+  <form method="post" action="<%= server ? `/servers/${server.id}/edit` : '/servers/new' %>">
+<% if (back) { %><input type="hidden" name="back" value="<%= back %>"><% } %>
+    <div class="field">
+      <label for="name">Name</label>
+      <input id="name" name="name" value="<%= values.name %>" maxlength="60" required>
+    </div>
+    <div class="field">
+      <label for="host">Host</label>
+      <input id="host" name="host" value="<%= values.host %>" autocapitalize="none" spellcheck="false" aria-describedby="host-hint" required>
+      <p class="hint" id="host-hint">Host name or IP address.</p>
+    </div>
+    <div class="field">
+      <label for="port">SSH port</label>
+      <input id="port" name="port" type="number" min="1" max="65535" value="<%= values.port %>" required>
+    </div>
+    <div class="field">
+      <label for="username">User name</label>
+      <input id="username" name="username" value="<%= values.username %>" autocomplete="off" autocapitalize="none" spellcheck="false" required>
+    </div>
+    <fieldset>
+      <legend>Login method</legend>
+      <label class="choice"><input type="radio" name="auth_type" value="password"<% if (values.auth_type !== 'key') { %> checked<% } %>>Password</label>
+      <label class="choice"><input type="radio" name="auth_type" value="key"<% if (values.auth_type === 'key') { %> checked<% } %>>Private key</label>
+    </fieldset>
+    <div data-auth="password">
+      <div class="field">
+        <label for="password">Password</label>
+        <input id="password" name="password" type="password" autocomplete="new-password" aria-describedby="password-hint">
+        <p class="hint" id="password-hint">For password login.<%= keep %></p>
+      </div>
+    </div>
+    <div data-auth="key">
+      <div class="field">
+        <label for="private_key">Private key</label>
+        <textarea id="private_key" name="private_key" autocomplete="off" spellcheck="false" aria-describedby="key-hint"></textarea>
+        <p class="hint" id="key-hint">For key login. Paste the whole key.<%= keep %></p>
+      </div>
+      <div class="field">
+        <label for="passphrase">Key passphrase (optional)</label>
+        <input id="passphrase" name="passphrase" type="password" autocomplete="new-password" aria-describedby="passphrase-hint">
+        <p class="hint" id="passphrase-hint">Only if the key is encrypted.<%= keep %></p>
+      </div>
+      <div class="field">
+        <label for="sudo_password">Sudo password (optional)</label>
+        <input id="sudo_password" name="sudo_password" type="password" autocomplete="new-password" aria-describedby="sudo-hint">
+        <p class="hint" id="sudo-hint">Only if this user needs a password for sudo.<%= keep %></p>
+      </div>
+    </div>
+<% if (server) { %>
+    <div class="field">
+      <label class="choice"><input type="checkbox" name="accept_key" value="1"<% if (values.accept_key) { %> checked<% } %>>Accept a new identity key</label>
+      <p class="hint">Only if you rebuilt this server or replaced its SSH keys.</p>
+    </div>
+<% } %>
+    <p class="hint">The connection is tested before saving.<% if (error) { %> Type passwords and keys again.<% } %></p>
+    <div class="actions">
+      <button class="button button-primary" type="submit"><%= server ? 'Save server' : 'Add server' %></button>
+      <a class="button button-secondary" href="<%= back ? '/import' : server ? `/servers/${server.id}` : '/servers' %>">Cancel</a>
+    </div>
+  </form>
+</section>
+<%- include('../partials/foot') %>

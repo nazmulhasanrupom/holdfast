@@ -1,0 +1,209 @@
+<%- include('../partials/head') %>
+<%- include('header') %>
+<% const base = `/servers/${server.id}/backups`; %>
+<% if (error) { %><p class="notice notice-error" role="alert"><%= error %></p><% } %>
+<section class="card">
+  <h2>Google Drive</h2>
+  <% if (!drive) { %>
+    <p><span class="status">Not connected</span></p>
+    <p>Until you connect Google Drive, backups stay on this app's disk.</p>
+    <a class="button button-secondary" href="/servers/<%= server.id %>/google">Set up Google Drive</a>
+  <% } else { %>
+    <p><span class="status <%= drive.state === 'connected' ? 'status-ok' : 'status-error' %>"><%= drive.state === 'connected' ? 'Connected' : 'Expired' %></span></p>
+    <dl class="facts gap">
+      <dt>Account</dt><dd><%= drive.account_email %></dd>
+      <dt>Folder</dt><dd><%= drive.folder_name %></dd>
+    </dl>
+    <% if (drive.error) { %><p><%= drive.error %></p><% } %>
+    <% if (drive.state === 'connected') { %>
+    <form method="post" action="<%= base %>/older/search">
+      <div class="actions">
+        <a class="button button-secondary" href="/servers/<%= server.id %>/google">Manage</a>
+        <button class="button button-secondary" type="submit">Search for older backups</button>
+      </div>
+    </form>
+    <% } else { %>
+    <a class="button button-secondary" href="/servers/<%= server.id %>/google">Manage</a>
+    <% } %>
+  <% } %>
+  <% if (older?.running) { %>
+    <p class="hint" role="status" data-poll="<%= base %>/older/state" data-state="<%= older.seq %>:1">Looking for older backups…</p>
+  <% } else if (older?.error && !older.groups.length && older.error !== 'No backups were found there.') { %>
+    <p class="hint"><%= older.error %></p>
+  <% } %>
+</section>
+
+<% if (older && older.groups.length) { %>
+<section class="card">
+  <h2>Older backups found in this Google Drive</h2>
+  <% if (older.groups.some((group) => group.locked)) { %>
+  <form class="gap" method="post" action="<%= base %>/older/unlock">
+    <div class="field">
+      <label for="older-password">Type the backup password to open them</label>
+      <input id="older-password" name="password" type="password" autocomplete="off" maxlength="1000" required>
+    </div>
+    <button class="button button-primary" type="submit">Unlock</button>
+  </form>
+  <% } %>
+  <% for (const group of older.groups) { %>
+    <% const at = group.createdAt ? new Date(group.createdAt).toISOString() : null; %>
+    <dl class="facts gap">
+      <dt>Server</dt><dd><%= group.name %></dd>
+      <% if (group.host) { %><dt>Address</dt><dd><%= group.host %></dd><% } %>
+      <% if (at) { %><dt>Last backup</dt><dd><time datetime="<%= at %>"><%= at.slice(0, 16).replace('T', ' ') %> UTC</time></dd><% } %>
+      <dt>Backups</dt><dd><%= group.count %></dd>
+    </dl>
+    <% if (group.locked) { %>
+    <p class="note">Locked</p>
+    <% } else { %>
+    <form method="post" action="<%= base %>/older/restore">
+      <input type="hidden" name="key" value="<%= group.key %>">
+      <button class="button button-primary" type="submit">Restore to this server</button>
+    </form>
+    <% } %>
+  <% } %>
+  <div class="actions">
+    <form method="post" action="/import/show">
+      <input type="hidden" name="server" value="<%= server.id %>">
+      <button class="button button-secondary" type="submit">Show all</button>
+    </form>
+    <form method="post" action="<%= base %>/older/search">
+      <button class="button button-secondary" type="submit">Search again</button>
+    </form>
+  </div>
+</section>
+<% } %>
+
+<section class="card">
+  <h2>What to back up</h2>
+  <% if (noRoot) { %><p class="notice">This user cannot act as root, so only files this user can read are included.</p><% } %>
+  <% if (unread) { %><p class="hint">Server information has not been read yet. Press Refresh to find folders and databases.</p><% } %>
+  <form method="post" action="<%= base %>/selection">
+  <% for (const [legend, name, items] of [['Folders', 'folder', what.folders], ['Docker volumes', 'volume', what.volumes], ['Databases', 'database', what.databases]]) { %>
+    <% if (items.length) { %>
+    <fieldset class="checks">
+      <legend><%= legend %></legend>
+      <% if (name === 'volume') { %><p class="hint">A copied volume of a running database may be damaged, so tick the database too.</p><% } %>
+      <% for (const item of items) { %>
+      <label><input type="checkbox" name="<%= name %>" value="<%= item.value %>"<% if (item.checked) { %> checked<% } %>><%= item.label %> <span class="note"><%= item.note %></span></label>
+      <% } %>
+    </fieldset>
+    <% } %>
+  <% } %>
+    <div class="field">
+      <label for="more">More folders, one per line</label>
+      <textarea id="more" name="more" spellcheck="false" autocapitalize="none"><%= what.more %></textarea>
+    </div>
+    <div class="actions">
+      <button class="button button-secondary" type="submit" name="action" value="save">Save</button>
+      <button class="button button-primary" type="submit" name="action" value="run">Back up now</button>
+    </div>
+  </form>
+</section>
+
+<section class="card">
+  <h2>Schedule</h2>
+  <form method="post" action="<%= base %>/schedule">
+    <div class="field">
+      <label class="choice"><input type="checkbox" name="enabled"<% if (schedule.enabled) { %> checked<% } %>>Back up on a schedule</label>
+    </div>
+    <div class="field">
+      <label for="frequency">How often</label>
+      <select id="frequency" name="frequency" data-switch>
+        <% for (const value of frequencies) { %><option value="<%= value %>"<% if (schedule.frequency === value) { %> selected<% } %>><%= value[0].toUpperCase() + value.slice(1) %></option><% } %>
+      </select>
+    </div>
+    <div class="field" data-when="weekly">
+      <label for="weekday">Weekday (weekly)</label>
+      <select id="weekday" name="weekday">
+        <% weekdays.forEach((label, value) => { %><option value="<%= value %>"<% if (Number(schedule.weekday) === value) { %> selected<% } %>><%= label %></option><% }) %>
+      </select>
+    </div>
+    <div class="field" data-when="monthly">
+      <label for="day">Day of the month, 1 to 28 (monthly)</label>
+      <input id="day" name="day" type="number" min="1" max="28" value="<%= schedule.day %>">
+    </div>
+    <div class="field">
+      <label for="time">Time</label>
+      <input id="time" name="time" type="time" value="<%= schedule.time %>">
+    </div>
+    <div class="field">
+      <label for="timezone">Time zone</label>
+      <input id="timezone" name="timezone" value="<%= schedule.timezone %>" data-prefill-timezone autocapitalize="none" spellcheck="false" placeholder="Europe/London">
+    </div>
+    <% if (next) { %><p>Next run: <time datetime="<%= next.toISOString() %>"><%= next.toISOString().slice(0, 16).replace('T', ' ') %> UTC</time></p><% } %>
+    <button class="button button-secondary" type="submit">Save schedule</button>
+  </form>
+</section>
+
+<section class="card">
+  <h2>Keep</h2>
+  <form method="post" action="<%= base %>/keep">
+    <div class="field">
+      <label class="choice"><input type="checkbox" name="enabled"<% if (keep.enabled) { %> checked<% } %>>Delete old backups</label>
+    </div>
+    <div class="field">
+      <label for="keep">Keep the last</label>
+      <input id="keep" name="keep" type="number" min="1" max="365" value="<%= keep.keep %>">
+      <p class="hint">Older backups are deleted for good, also in Google Drive. Imported backups are never deleted. A smaller number takes effect after the next backup. Of the safety backups that restores make, the last 3 are kept.</p>
+    </div>
+    <button class="button button-secondary" type="submit">Save</button>
+  </form>
+</section>
+
+<% if (restores.length) { %>
+<section class="card">
+  <h2>Restores</h2>
+  <% if (poll.restoring) { %>
+  <p class="notice" role="status" data-poll="<%= base %>/state" data-state="<%= poll.state %>">Restore in progress: <span data-poll-text><%= poll.text %></span></p>
+  <% } %>
+  <div class="table-wrap">
+    <table class="backups" role="table">
+      <thead role="rowgroup"><tr role="row"><th role="columnheader">Date</th><th role="columnheader">Backup</th><th role="columnheader">Where</th><th role="columnheader">Status</th><th role="columnheader">Details</th></tr></thead>
+      <tbody role="rowgroup">
+      <% for (const row of restores) { %>
+        <% const at = new Date(row.created_at).toISOString(); %>
+        <tr role="row">
+          <td role="cell" class="date"><time datetime="<%= at %>"><%= at.slice(0, 16).replace('T', ' ') %> UTC</time></td>
+          <td role="cell" class="how" data-label="Backup"><%= row.backup_name %></td>
+          <td role="cell" class="place" data-label="Where"><%= row.mode === 'folder' ? row.target_folder : row.mode === 'smart' ? 'As it was' : 'Original place' %></td>
+          <td role="cell" class="state"><span class="status <%= states[row.state].style %>"><%= states[row.state].label %></span></td>
+          <td role="cell" class="detail"><%= row.error %><% if (row.problems) { %><ul><% for (const line of row.problems.split('\n')) { %><li><%= line %></li><% } %></ul><% } %><% if (row.notes) { %><details><summary>Notes</summary><ul><% for (const line of row.notes.split('\n')) { %><li><%= line %></li><% } %></ul></details><% } %><% if (row.safety_backup_id && row.state !== 'queued' && row.state !== 'running') { %><div class="actions"><a class="button button-secondary" href="<%= base %>/<%= row.safety_backup_id %>/restore">Undo</a></div><% } %></td>
+        </tr>
+      <% } %>
+      </tbody>
+    </table>
+  </div>
+</section>
+<% } %>
+
+<section class="card">
+  <h2>Backups</h2>
+  <% if (poll.state && !poll.restoring) { %>
+  <p class="notice" role="status" data-poll="<%= base %>/state" data-state="<%= poll.state %>"><%= backups.some((row) => row.trigger === 'import' && row.state === 'running') ? 'Import' : 'Backup' %> in progress: <span data-poll-text><%= poll.text %></span></p>
+  <% } %>
+  <% if (!backups.length) { %>
+    <p>No backups yet.</p>
+  <% } else { %>
+  <div class="table-wrap">
+    <table class="backups" role="table">
+      <thead role="rowgroup"><tr role="row"><th role="columnheader">Date</th><th role="columnheader">How</th><th role="columnheader">Size</th><th role="columnheader">Place</th><th role="columnheader">Status</th><th role="columnheader">Details</th><th role="columnheader"></th></tr></thead>
+      <tbody role="rowgroup">
+      <% for (const row of backups) { %>
+        <% const at = new Date(row.created_at).toISOString(); %>
+        <tr role="row">
+          <td role="cell" class="date"><time datetime="<%= at %>"><%= at.slice(0, 16).replace('T', ' ') %> UTC</time></td>
+          <td role="cell" class="how" data-label="How"><%= { schedule: 'Schedule', import: 'Imported', safety: 'Safety' }[row.trigger] ?? 'Now' %></td>
+          <td role="cell" class="size"<% if (row.size !== null) { %> data-label="Size"<% } %>><%= row.size === null ? '' : bytes(row.size) %></td>
+          <td role="cell" class="place" data-label="Place"><%= row.target === 'drive' ? 'Google Drive' : "App's disk" %><% if (row.locked) { %> <span class="note">Locked</span><% } %></td>
+          <td role="cell" class="state"><span class="status <%= states[row.state].style %>"><%= row.trigger === 'import' && row.state === 'running' ? 'Reading the file…' : states[row.state].label %></span></td>
+          <td role="cell" class="detail"><%= row.error %><% if (row.problems) { %><ul><% for (const line of row.problems.split('\n')) { %><li><%= line %></li><% } %></ul><% } %></td>
+          <td role="cell" class="download"><% if (row.state === 'done' || row.state === 'partial') { %><div class="actions"><a class="button button-secondary" href="<%= base %>/<%= row.id %>/download">Download</a><a class="button button-secondary" href="<%= base %>/<%= row.id %>/restore">Restore</a></div><% if (row.locked) { %><a class="note" href="<%= base %>/<%= row.id %>/download?locked=1">Download locked file</a><% } %><% } %></td>
+        </tr>
+      <% } %>
+      </tbody>
+    </table>
+  </div>
+  <% } %>
+</section>
+<%- include('../partials/foot') %>

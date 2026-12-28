@@ -1,0 +1,131 @@
+<%- include('../partials/head') %>
+<%- include('header') %>
+<% const base = `/servers/${server.id}/backups`; %>
+<% const at = new Date(backup.created_at).toISOString(); %>
+<% const action = `${base}/${backup.id}/restore`; %>
+<% const smart = form.mode === 'smart'; %>
+<% if (error) { %><p class="notice notice-error" role="alert"><%= error %></p><% } %>
+<% if (backup.trigger === 'import') { %><p class="notice notice-error">Only restore files that you trust. A backup can change everything on this server.</p><% } %>
+<% if (undoOf) { %>
+<% const before = new Date(undoOf.created_at).toISOString(); %>
+<p class="notice">This puts back what was there before the restore of <time datetime="<%= before %>"><%= before.slice(0, 16).replace('T', ' ') %> UTC</time>. Files that the restore added stay.</p>
+<% } %>
+<section class="card">
+  <h2>Put everything back as it was</h2>
+  <dl class="facts gap">
+    <% if (told?.name) { %><dt>Server</dt><dd><%= told.name %></dd><% } %>
+    <% if (told?.host) { %><dt>Address</dt><dd><%= told.host %></dd><% } %>
+    <% if (told?.os) { %><dt>System</dt><dd><%= told.os %></dd><% } %>
+    <dt>Date</dt><dd><time datetime="<%= at %>"><%= at.slice(0, 16).replace('T', ' ') %> UTC</time></dd>
+    <dt>Size</dt><dd><%= bytes(backup.size) %></dd>
+    <dt>Place</dt><dd><%= backup.target === 'drive' ? 'Google Drive' : "App's disk" %></dd>
+    <dt>File</dt><dd><%= backup.file_name %></dd>
+  </dl>
+  <form class="check-form" method="get" action="<%= action %>">
+    <% if (servers.length > 1) { %>
+    <div class="field">
+      <label for="to">Restore to server</label>
+      <select id="to" name="to" data-autosubmit>
+        <% for (const item of servers) { %><option value="<%= item.id %>"<% if (item.id === to.id) { %> selected<% } %>><%= item.name %></option><% } %>
+      </select>
+    </div>
+    <% } else { %><input type="hidden" name="to" value="<%= to.id %>"><% } %>
+    <button class="button button-secondary" type="submit" name="check" value="1">Check again</button>
+  </form>
+  <% if (check?.running) { %>
+    <p class="notice" role="status" data-poll="<%= action %>/state?to=<%= to.id %>" data-state="<%= check.seq %>:1">Checking the server…</p>
+  <% } else if (check?.error) { %>
+    <p class="notice notice-error"><%= check.error %></p>
+  <% } %>
+  <% for (const warning of plan.warnings) { %><p class="notice notice-error"><%= warning %></p><% } %>
+  <% if (!plan.checked) { %>
+    <p>The server is not checked yet. It is checked again when the restore starts.</p>
+  <% } else if (plan.sameMachine === true) { %>
+    <p><strong>This is the same machine.</strong></p>
+  <% } else if (plan.sameMachine === false) { %>
+    <p><strong>This is another machine.</strong></p>
+  <% } else { %>
+    <p><strong>It is not known whether this is the same machine, so it is treated as another one.</strong></p>
+  <% } %>
+  <% if (guessed) { %><p class="notice">This backup is older and did not record what it holds. The plan shows what is selected now.</p><% } %>
+  <h3>What happens</h3>
+  <ol>
+    <% for (const step of plan.steps) { %><li><%= step.text %></li><% } %>
+  </ol>
+  <% if (plan.problems.length || plan.notes.length) { %>
+  <ul>
+    <% for (const line of [...plan.problems, ...plan.notes]) { %><li><%= line %></li><% } %>
+  </ul>
+  <% } %>
+  <p class="hint">Files in the backup replace the files on the server. Databases are replaced completely. Containers that use a volume stop for a short time. Make a fresh backup first.</p>
+  <% const blocked = check?.running ? 'Wait for the check.' : check?.error ? `Not possible until the check works: ${check.error}` : null; %>
+  <form method="post" action="<%= action %>">
+    <input type="hidden" name="mode" value="smart">
+    <input type="hidden" name="to" value="<%= to.id %>">
+    <div class="field">
+      <label for="smart-confirm">Type the server name, <%= to.name %></label>
+      <input id="smart-confirm" name="confirm" value="<%= smart ? form.confirm : '' %>" autocomplete="off" autocapitalize="none" spellcheck="false"<% if (blocked) { %> disabled<% } %>>
+    </div>
+    <div class="field">
+      <label class="choice"><input type="checkbox" name="safety"<% if (form.safety || !smart) { %> checked<% } %>>Make a safety backup first</label>
+      <p class="hint">So you can undo this restore. It needs time and space. The last 3 safety backups are kept.</p>
+    </div>
+    <% if (blocked) { %><p class="hint" id="blocked"><%= blocked %></p><% } %>
+    <div class="actions">
+      <button class="button button-primary" type="submit"<% if (blocked) { %> disabled aria-describedby="blocked"<% } %>>Put everything back</button>
+      <a class="button button-secondary" href="<%= base %>">Cancel</a>
+    </div>
+  </form>
+</section>
+
+<section class="card">
+<details<% if (error && !smart) { %> open<% } %>>
+  <summary>Choose the items yourself</summary>
+  <form method="post" action="<%= action %>">
+    <% if (guessed) { %><p class="notice">This backup is older and did not record what it holds. The list shows what is selected now. Anything not in the backup is reported.</p><% } %>
+    <% for (const [legend, name, items] of groups) { %>
+      <% if (items.length) { %>
+      <fieldset class="checks">
+        <legend><%= legend %></legend>
+        <% for (const item of items) { %>
+        <label><input type="checkbox" name="<%= name %>" value="<%= item.value %>"<% if (form[name].includes(item.value)) { %> checked<% } %>><%= item.label %></label>
+        <% } %>
+      </fieldset>
+      <% } %>
+    <% } %>
+    <fieldset class="checks">
+      <legend>Where to</legend>
+      <label><input type="radio" name="mode" value="folder"<% if (form.mode !== 'inplace') { %> checked<% } %>>Into a new folder</label>
+      <label><input type="radio" name="mode" value="inplace"<% if (form.mode === 'inplace') { %> checked<% } %>>Back to the original place</label>
+    </fieldset>
+    <div class="field">
+      <label for="target">New folder on the server</label>
+      <input id="target" name="target" value="<%= form.target %>" autocapitalize="none" spellcheck="false">
+      <p class="hint">It must not exist yet, or be empty. No container and no database is changed.</p>
+    </div>
+    <div class="notice notice-error">
+      <p>Before you restore to the original place:</p>
+      <ul>
+        <li>Files in the backup replace the files on the server. Other files stay.</li>
+        <li>Databases are replaced completely. Newer data in them is lost.</li>
+        <li>Containers that use a chosen volume stop for a short time.</li>
+        <li>Restoring /etc onto a different machine can break its network or its login.</li>
+      </ul>
+      <p>Make a fresh backup first.</p>
+    </div>
+    <div class="field">
+      <label for="confirm">Original place only: type the server name, <%= server.name %></label>
+      <input id="confirm" name="confirm" value="<%= smart ? '' : form.confirm %>" autocomplete="off" autocapitalize="none" spellcheck="false">
+    </div>
+    <div class="field">
+      <label class="choice"><input type="checkbox" name="safety"<% if (form.safety || smart) { %> checked<% } %>>Make a safety backup first</label>
+      <p class="hint">Original place only. So you can undo this restore. It needs time and space. The last 3 safety backups are kept.</p>
+    </div>
+    <div class="actions">
+      <button class="button button-primary" type="submit">Restore</button>
+      <a class="button button-secondary" href="<%= base %>">Cancel</a>
+    </div>
+  </form>
+</details>
+</section>
+<%- include('../partials/foot') %>

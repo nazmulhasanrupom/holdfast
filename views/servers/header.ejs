@@ -1,0 +1,20 @@
+<div class="page-header">
+  <div>
+    <h1><%= server.name %></h1>
+    <span class="mono"><%= server.username %>@<%= server.host %>, port <%= server.port %></span>
+    <span class="status <%= status.style %>"><%= status.label %></span>
+  </div>
+  <div class="actions">
+    <form method="post" action="/servers/<%= server.id %>/refresh">
+      <button class="button button-secondary" type="submit">Refresh</button>
+    </form>
+    <a class="button button-secondary" href="/servers/<%= server.id %>/edit">Edit</a>
+    <form method="post" action="/servers/<%= server.id %>/delete" data-confirm="Delete <%= server.name %> from this app? Its schedule and the backups on this app's disk are removed. Files in Google Drive stay. The server itself is not changed.">
+      <button class="button button-danger" type="submit">Delete</button>
+    </form>
+  </div>
+</div>
+<nav class="tabs" aria-label="Server">
+  <a href="/servers/<%= server.id %>"<% if (tab === 'overview') { %> aria-current="page"<% } %>>Overview</a>
+  <a href="/servers/<%= server.id %>/backups"<% if (tab === 'backups') { %> aria-current="page"<% } %>>Backups</a>
+</nav>

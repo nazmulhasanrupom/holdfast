@@ -1,0 +1,38 @@
+<%- include('../partials/head') %>
+<div class="page-header">
+  <h1>Servers</h1>
+<% if (servers.length) { %>
+  <a class="button button-primary" href="/servers/new">Add server</a>
+<% } %>
+</div>
+
+<% if (mailProblem) { %>
+<p class="notice notice-error" role="alert">Messages cannot be sent: <%= mailProblem %> <a href="/settings">Settings</a></p>
+<% } %>
+
+<% if (!servers.length) { %>
+<section class="card empty">
+  <h2>No servers yet</h2>
+  <p>Add a server with its SSH details to see what runs on it and back it up.</p>
+  <a class="button button-primary" href="/servers/new">Add server</a>
+</section>
+<% } else { %>
+<section class="card">
+  <div class="table-wrap">
+    <table>
+      <thead><tr><th>Name</th><th>Host</th><th>System</th><th>Status</th></tr></thead>
+      <tbody>
+<% for (const server of servers) { %>
+        <tr>
+          <td><a href="/servers/<%= server.id %>"><%= server.name %></a></td>
+          <td class="mono"><%= server.host %><% if (server.port !== 22) { %>, port <%= server.port %><% } %></td>
+          <td><%= server.os ?? 'Not known yet' %></td>
+          <td><span class="status <%= server.status.style %>"><%= server.status.label %></span></td>
+        </tr>
+<% } %>
+      </tbody>
+    </table>
+  </div>
+</section>
+<% } %>
+<%- include('../partials/foot') %>

@@ -1,0 +1,129 @@
+<%- include('partials/head') %>
+<div class="page-header">
+  <h1>Settings</h1>
+</div>
+
+<section class="card">
+  <h2>App URL</h2>
+  <% if (errors.appUrl) { %><p class="notice notice-error" role="alert"><%= errors.appUrl %></p><% } %>
+  <form method="post" action="/settings">
+    <input type="hidden" name="action" value="app_url">
+    <div class="field">
+      <label for="app_url">Public address</label>
+      <input id="app_url" name="app_url" type="url" value="<%= appUrl || '' %>" aria-describedby="url-hint" data-prefill-origin required>
+      <p class="hint" id="url-hint">Share links and Google sign-in use this address.</p>
+    </div>
+    <button class="button button-primary" type="submit">Save URL</button>
+  </form>
+</section>
+
+<section class="card">
+  <h2>Messages</h2>
+  <p>The app sends you an email when a scheduled backup fails or when Google access ends.</p>
+  <% if (errors.messages) { %><p class="notice notice-error" role="alert"><%= errors.messages %></p><% } %>
+  <% if (!messages.connection) { %>
+    <p><span class="status">Not connected</span></p>
+  <% } else if (messages.connection.state === 'connected') { %>
+    <p><span class="status status-ok">Connected</span> as <%= messages.connection.email %></p>
+    <% if (messages.problem) { %><p class="notice notice-error" role="alert">Messages cannot be sent: <%= messages.problem %></p><% } %>
+  <% } else { %>
+    <p><span class="status status-error">Ended</span> <%= messages.connection.email %></p>
+    <p><%= messages.connection.error %></p>
+  <% } %>
+  <form method="post" action="/settings">
+    <input type="hidden" name="action" value="mail">
+    <div class="field">
+      <label for="mail_to">Send messages to</label>
+      <input id="mail_to" name="mail_to" type="email" value="<%= messages.to %>" maxlength="254" required>
+    </div>
+    <div class="field">
+      <label class="choice"><input type="checkbox" name="mail_on"<% if (messages.on) { %> checked<% } %>>Send messages</label>
+    </div>
+    <button class="button button-primary" type="submit">Save messages</button>
+  </form>
+  <% if (!messages.configured) { %><p class="hint">Save the Google client ID and secret first: open a server, then its Google Drive page.</p><% } %>
+  <div class="actions gap-top">
+    <form method="post" action="/settings/messages/connect">
+      <button class="button button-secondary" type="submit"<% if (!messages.configured) { %> disabled<% } %>>Connect Google for messages</button>
+    </form>
+    <% if (messages.connection) { %>
+    <form method="post" action="/settings">
+      <input type="hidden" name="action" value="mail_test">
+      <button class="button button-secondary" type="submit">Send a test message</button>
+    </form>
+    <form method="post" action="/settings" data-confirm="Disconnect Google for messages? No more messages are sent.">
+      <input type="hidden" name="action" value="mail_disconnect">
+      <button class="button button-danger" type="submit">Disconnect</button>
+    </form>
+    <% } %>
+  </div>
+  <details class="howto">
+    <summary>How to set this up</summary>
+    <ol>
+      <li>Use the same Google project as for Drive. Enable the Gmail API there.</li>
+      <li>Add the scope <code>https://www.googleapis.com/auth/gmail.send</code> to the consent screen.</li>
+      <li>Press "Connect Google for messages" and sign in with your own account.</li>
+      <li>Google warns that the app is "not verified" for this permission. That is normal for your own app: choose Advanced, then continue. Only you see it, not your clients.</li>
+    </ol>
+  </details>
+</section>
+
+<section class="card">
+  <h2>Password</h2>
+  <% if (errors.password) { %><p class="notice notice-error" role="alert"><%= errors.password %></p><% } %>
+  <form method="post" action="/settings">
+    <input type="hidden" name="action" value="password">
+    <div class="field">
+      <label for="current">Current password</label>
+      <input id="current" name="current" type="password" autocomplete="current-password" required>
+    </div>
+    <div class="field">
+      <label for="password">New password</label>
+      <input id="password" name="password" type="password" autocomplete="new-password" minlength="10" maxlength="200" aria-describedby="password-hint" required>
+      <p class="hint" id="password-hint">At least 10 characters. Other sessions are logged out.</p>
+    </div>
+    <div class="field">
+      <label for="confirm">Confirm new password</label>
+      <input id="confirm" name="confirm" type="password" autocomplete="new-password" minlength="10" maxlength="200" required>
+    </div>
+    <button class="button button-primary" type="submit">Change password</button>
+  </form>
+</section>
+
+<section class="card">
+  <h2>Backup password</h2>
+  <p><span class="status <%= locking ? 'status-ok' : '' %>"><%= locking ? 'On' : 'Off' %></span></p>
+  <p>New backups are locked with this password. Without it nobody can open them, also not you. Write it down and keep it outside this app.</p>
+  <% if (errors.backupPassword) { %><p class="notice notice-error" role="alert"><%= errors.backupPassword %></p><% } %>
+  <form method="post" action="/settings">
+    <input type="hidden" name="action" value="backup_password">
+    <div class="field">
+      <label for="backup_password"><%= locking ? 'New backup password' : 'Backup password' %></label>
+      <input id="backup_password" name="backup_password" type="password" autocomplete="new-password" minlength="12" maxlength="200" aria-describedby="backup-hint" required>
+      <p class="hint" id="backup-hint">At least 12 characters. Older backups still open with their old password.</p>
+    </div>
+    <div class="field">
+      <label for="backup_confirm">Type it again</label>
+      <input id="backup_confirm" name="backup_confirm" type="password" autocomplete="new-password" minlength="12" maxlength="200" required>
+    </div>
+    <div class="field">
+      <label for="backup_admin">Current admin password</label>
+      <input id="backup_admin" name="admin" type="password" autocomplete="current-password" required>
+    </div>
+    <div class="field">
+      <label class="choice"><input type="checkbox" name="written" required>I wrote the password down</label>
+    </div>
+    <button class="button button-primary" type="submit"><%= locking ? 'Change backup password' : 'Set backup password' %></button>
+  </form>
+  <% if (locking) { %>
+  <form class="gap-top" method="post" action="/settings">
+    <input type="hidden" name="action" value="backup_password_off">
+    <div class="field">
+      <label for="off_admin">Current admin password</label>
+      <input id="off_admin" name="admin" type="password" autocomplete="current-password" required>
+    </div>
+    <button class="button button-secondary" type="submit">Switch off</button>
+  </form>
+  <% } %>
+</section>
+<%- include('partials/foot') %>
