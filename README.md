@@ -27,7 +27,16 @@ Point the domain at the server, then use Caddy with this Caddyfile:
 Then open Settings and set the App URL to `https://manager.example.com`.
 
 If Caddy runs on the same host, close port 8080 to the outside.
-In `docker-compose.yml`, change the port line to `"127.0.0.1:8080:8080"` and start again.
+In `docker-compose.override.yml`, change the port line to `"127.0.0.1:8080:8080"` and start again.
+
+## Coolify
+
+Coolify has its own proxy and HTTPS, so you do not need Caddy or an open port.
+
+1. Add this repository as an application with the build pack "Docker Compose".
+2. Set the domain of the service `server-manager` to `https://manager.example.com:8080`.
+   The `:8080` tells Coolify the port inside the container. You open the site without it.
+3. Deploy, open `https://manager.example.com`, and create the admin at once.
 
 ## Google Drive setup
 

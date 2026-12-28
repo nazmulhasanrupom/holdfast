@@ -2,8 +2,10 @@ services:
   server-manager:
     build: .
     container_name: server-manager
-    ports:
-      - "8080:8080"
+    # The port on the server itself is opened in docker-compose.override.yml.
+    # Coolify and similar tools read only this file and use their own proxy.
+    expose:
+      - "8080"
     volumes:
       - server-manager-data:/data
     restart: unless-stopped

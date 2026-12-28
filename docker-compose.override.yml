@@ -1,0 +1,5 @@
+# Read automatically by "docker compose up". Tools with their own proxy, like Coolify, skip it.
+services:
+  server-manager:
+    ports:
+      - "8080:8080"
