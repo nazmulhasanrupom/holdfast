@@ -9,13 +9,15 @@ import { CLIENT_ID, CLIENT_SECRET, startFakeGoogle } from './fake-google.js';
 const PASSWORD = 'correct horse battery';
 
 /** fake: a stand-in for Google that another app already uses; it is left running. */
-export async function startApp({ dataDir = mkdtempSync(path.join(tmpdir(), 'sm-backup-')), google = false, fake: shared, scanOptions } = {}) {
+export async function startApp({ dataDir = mkdtempSync(path.join(tmpdir(), 'sm-backup-')), google = false, fake: shared, scanOptions, scannerUrl, scannerTokenFile } = {}) {
   const fake = shared ?? (google ? await startFakeGoogle() : null);
   const { app, db, close } = createApp({
     dataDir,
     googleEndpoints: fake?.endpoints,
     googleOptions: { sleep: async () => {} },
     scanOptions,
+    scannerUrl,
+    scannerTokenFile,
   });
   const server = app.listen(0, '127.0.0.1');
   await new Promise((resolve) => server.once('listening', resolve));

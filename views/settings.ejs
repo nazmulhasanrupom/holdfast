@@ -19,7 +19,7 @@
 
 <section class="card">
   <h2>Messages</h2>
-  <p>The app sends you an email when a scheduled backup fails or when Google access ends.</p>
+  <p>The app sends you an email when a scheduled backup fails, when a scheduled security check fails or gets worse, or when Google access ends.</p>
   <% if (errors.messages) { %><p class="notice notice-error" role="alert"><%= errors.messages %></p><% } %>
   <% if (!messages.connection) { %>
     <p><span class="status">Not connected</span></p>

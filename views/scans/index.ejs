@@ -16,14 +16,16 @@
 <section class="card">
   <div class="table-wrap">
     <table>
-      <thead><tr><th>Target</th><th>Grade</th><th>State</th><th>Last check</th></tr></thead>
+      <thead><tr><th>Target</th><th>Grade</th><th>Change</th><th>State</th><th>Last check</th><th>Next run</th></tr></thead>
       <tbody>
 <% for (const target of targets) { const when = target.finished_at ?? target.started_at; %>
         <tr>
           <td><% if (target.scan_id) { %><a href="/checks/scans/<%= target.scan_id %>"><%= target.name %></a><% } else { %><%= target.name %><% } %></td>
-          <td class="mono"><%= target.score_grade ? `${target.score_grade} (${target.score_number})` : '-' %></td>
+          <td class="mono"><%= target.grade ?? '-' %></td>
+          <td><% if (target.trend) { %><span class="status <%= target.trend.style %>"><%= target.trend.label %></span><% } else { %>-<% } %></td>
           <td><% if (target.state) { %><span class="status <%= states[target.state].style %>"><%= states[target.state].label %></span><% } else { %>Not checked yet<% } %></td>
           <td><% if (when) { %><time datetime="<%= new Date(when).toISOString() %>"><%= new Date(when).toISOString().slice(0, 16).replace('T', ' ') %> UTC</time><% } %></td>
+          <td><% if (target.next) { %><time datetime="<%= target.next.toISOString() %>"><%= target.next.toISOString().slice(0, 16).replace('T', ' ') %> UTC</time><% } else { %>-<% } %></td>
         </tr>
 <% } %>
       </tbody>

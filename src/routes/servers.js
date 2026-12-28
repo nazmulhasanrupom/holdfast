@@ -290,6 +290,7 @@ export function serversRoutes(context) {
     const server = find(req.params.id);
     if (!server) return next();
     context.scheduler.remove(server.id);
+    context.scheduler.checks.removeServer(server.id);
     context.preflight.removeServer(server.id);
     await context.restores.removeServer(server.id);
     await context.backups.removeServer(server.id);

@@ -235,8 +235,8 @@ describe('the Retry button', () => {
     const list = await page(id);
     await web.app.locals.preflight.wait(id);
     assert.match(list, /Done in 2 parts/);
-    assert.match(list, new RegExp(`href="/servers/${id}/backups/${part}/restore">Part 2, 2026-01-02 00:00 UTC`));
-    assert.match(list, /Part of the backup of 2026-01-01 00:00 UTC/);
+    assert.match(list, new RegExp(`href="/servers/${id}/backups/${part}/restore">Part 2, <time datetime="[^"]+">2026-01-02 00:00 UTC</time>`));
+    assert.match(list, /Part of the backup of <time datetime="[^"]+">2026-01-01 00:00 UTC<\/time>/);
     assert.doesNotMatch(list, /Database dump failed|Retry /);
     assert.equal(get(root).state, 'partial');
     const first = await (await web.get(`/servers/${id}/backups/${root}/restore`)).text();

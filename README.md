@@ -5,6 +5,7 @@ A server manager with backups.
 Add your servers by SSH and see what is on them.
 Back up folders, Docker volumes and databases, now or on a schedule.
 Backups go to Google Drive, or stay on this app's disk.
+Check a server or your website for security weak points.
 
 ## Start
 
@@ -38,6 +39,14 @@ Coolify has its own proxy and HTTPS, so you do not need Caddy or an open port.
    The `:8080` tells Coolify the port inside the container. You open the site without it.
 3. Deploy, open `https://manager.example.com`, and create the admin at once.
 
+Both services, `server-manager` and `scanner`, come from `docker-compose.yml`.
+Only `server-manager` gets a domain. Never give `scanner` a domain or a port.
+
+Coolify makes three volumes: `server-manager-data`, `server-manager-scanner` and `server-manager-trivy`.
+
+The first deploy takes several minutes: the scanner image downloads and checks its tools.
+To update, deploy again.
+
 ## Google Drive setup
 
 Open a server, then its Google Drive page. It shows the redirect URI.
@@ -70,6 +79,12 @@ Client Drive links still ask only for access to files made by this app.
 
 The same problem of a server is sent at most once in 24 hours.
 Manual backups and restores send nothing.
+
+A scheduled security check sends at most one message, and only when it failed, found a
+critical or high problem that the check before did not have, or got a worse grade. The first
+check of a target sends one when it has a critical or high problem. Only tools that ran to
+their end are compared. The message holds the name of the target, the grades, the numbers of
+findings and a link; never what was found. Checks you start by hand send nothing.
 A message that cannot be sent is tried again for 24 hours.
 Once a day the app checks that each Google access still works.
 
@@ -202,6 +217,130 @@ A locked file also opens without the app, with [age](https://age-encryption.org)
 
 Then unpack `backup.tar.gz`.
 
+## Security check
+
+"Security check" scans a server you added, or a website, and gives a grade from A to F,
+the findings, their evidence and how to fix them.
+
+It only looks. It changes, installs, restarts and deletes nothing on what it checks.
+
+### What can be checked
+
+- A server you added.
+- A site name found on such a server.
+- A web address that you type.
+
+Only that exact host is checked, at one IP address that is fixed at the start.
+No subdomains, no IP ranges. A redirect to another host is reported, not followed.
+
+For a typed address, and for a site name that does not point to the server, you must tick
+"I own this site or have written permission to test it." Who ticked it, and when, is saved.
+A typed address cannot be a private or loopback address. Checking a system without permission
+can be against the law.
+
+### Tools
+
+| Tool | What it finds | Needs an added server |
+| --- | --- | --- |
+| Web checks, nuclei, Nikto | Public secret files, missing headers, known web mistakes | No |
+| testssl.sh | Weak HTTPS and certificate problems | No |
+| Port scan (nmap) | Open ports, databases open to the network | No |
+| ZAP (off unless ticked, slow) | More web problems, from the pages it follows | No |
+| ssh-audit | Weak SSH settings | Yes |
+| Lynis | Weak server settings | Yes |
+| Trivy | Programs with known holes | Yes |
+
+"Needs an added server" means the server itself is picked, not one of its sites.
+
+### Speed and time
+
+Gentle sends at most 5 requests a second to the target, Normal at most 15.
+There is nothing faster.
+
+A check of a small site with all tools took about 6 minutes at Normal. With Gentle, count on 15 to 20.
+A larger site takes longer. A tool that runs out of its time keeps what it found, and the check is
+marked partly done. The very first check also downloads Trivy's list.
+
+One check per target runs at a time, and two checks in all. More wait their turn.
+A check stops after 30 minutes, or 45 with ZAP. You can cancel it at any time.
+
+### The grade
+
+Each check starts at 100 points. A critical finding takes off 25, high 12, medium 5 and low 1.
+The same problem found by two tools counts once.
+One kind of problem takes off at most 40 points (server settings at most 15,
+known holes in programs at most 60).
+
+A is 90 or more, B 80, C 65, D 50, below that F.
+With a critical finding open the grade is D at best. With a high one it is B at best.
+
+A tool that failed or was skipped adds no findings. Look at the list of tools on the page
+before you trust a grade.
+
+### Repeat and mails
+
+Under "Repeat this check" on a result, choose daily, weekly or monthly.
+It runs with the tools and speed of the last start.
+A mail is sent only when it failed, found a new critical or high problem, or got a worse grade.
+See "Messages". The card "Since the last check" compares only tools that ran to their end both times.
+
+### Report
+
+A result can be downloaded as HTML or JSON, and the fix list can be copied.
+The report holds the evidence. Share it only with people who may fix the problems.
+Passwords and keys found in files are masked, and the evidence is stored encrypted.
+
+### What it reads on the server
+
+"Server settings" and "Known holes in programs" use the saved SSH login, with sudo if needed.
+
+- Lynis runs from a temporary folder in `/var/tmp`, which is removed after the check.
+- For Trivy the app reads the lists of installed packages: of the system, of running containers,
+  and lock files of apps such as `package-lock.json`. It never reads `.env` or other secret files.
+
+### What it does not do
+
+It does not attack, guess passwords or flood. It does not fix anything by itself.
+A good grade is not a promise that nothing is wrong.
+
+### fail2ban
+
+A firewall such as fail2ban may block the address of Holdfast after many requests.
+Backups over SSH then fail for a while. Before the first check, add that address to `ignoreip`
+in `/etc/fail2ban/jail.local` on the server:
+
+    [DEFAULT]
+    ignoreip = 127.0.0.1/8 ::1 <address of Holdfast>
+
+Then run `sudo fail2ban-client reload`.
+
+## The scanner container
+
+The scan tools run in a second container, `server-manager-scanner`. It is kept apart because the
+tools read data from servers that you cannot trust. It cannot see the app's data or saved passwords.
+
+Never publish its port (8090). The app reaches it inside Docker.
+
+- Disk: the image is about 0.9 GB. Trivy's list of known holes is about 2 GB,
+  and about 4 GB for a short time while it updates. It is downloaded at most once a day.
+- Memory: at most 2 GB.
+
+When it does not run, the app works as usual. A check then runs only the built-in web checks,
+and the other tools show as skipped. It is used again as soon as it runs.
+
+### Licenses of the bundled tools
+
+- [nmap](https://nmap.org/npsl/): Nmap Public Source License
+- [nuclei](https://github.com/projectdiscovery/nuclei): MIT
+- [nuclei-templates](https://github.com/projectdiscovery/nuclei-templates): MIT
+- [testssl.sh](https://github.com/testssl/testssl.sh): GPL 2.0
+- [Nikto](https://cirt.net/Nikto-Licensing): GPL 3.0 for the code. Its database files have their own terms,
+  so do not pass the scanner image on to others.
+- [ssh-audit](https://github.com/jtesta/ssh-audit): MIT
+- [Lynis](https://github.com/CISOfy/lynis): GPL 3.0
+- [Trivy](https://github.com/aquasecurity/trivy): Apache 2.0
+- [ZAP](https://github.com/zaproxy/zaproxy): Apache 2.0
+
 ## If this app or a server is lost
 
 Keep the Google client ID and client secret in a safe place.
@@ -229,7 +368,7 @@ Not put back by the app:
 
 ## Where your data lives
 
-The Docker container, the volume and the files inside a backup use the name `server-manager`.
+The Docker containers, the volumes and the files inside a backup use the name `server-manager`.
 Do not rename them: the app needs these names to find your data and old backups.
 
 Everything is in the Docker volume `server-manager-data`, at `/data` in the container:
@@ -238,9 +377,13 @@ Everything is in the Docker volume `server-manager-data`, at `/data` in the cont
 - `secret.key`: the key for the saved passwords and tokens.
 - `server-manager-backups/`: backups kept on the app's disk.
 
+The scanner has two more volumes: `server-manager-scanner` (the token the app uses to talk to it)
+and `server-manager-trivy` (the list of known holes). Both are made again by themselves.
+Only `server-manager-data` needs a backup.
+
 Keep `app.db` and `secret.key` together. Copy both, or neither.
 Without `secret.key` the saved passwords cannot be read.
-`docker compose down -v` deletes the volume, so do not use `-v`.
+`docker compose down -v` deletes the volumes, so do not use `-v`.
 
 ## Update
 
@@ -248,9 +391,12 @@ Get the new files, then run:
 
     docker compose up -d --build
 
+The first build of the scanner takes several minutes. Later ones reuse what did not change.
+
 ## Run tests
 
     npm install
     npm test
 
 Needs Node 22.13 or newer. Some tests need Docker, and are skipped without it.
+With Docker they take about 2 to 3 minutes, and longer the first time, when the test images are built.

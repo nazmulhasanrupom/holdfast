@@ -6,6 +6,9 @@ export const SCORING = {
   weights: { critical: 25, high: 12, medium: 5, low: 1, info: 0 },
   // The most one category can take off, so many small things of one kind cannot sink the score alone.
   categoryCap: 40,
+  // Categories with less than that. "hardening" is the many small suggestions about a server.
+  // "software" is known holes in programs: more, so that several critical ones with a fix end at F.
+  categoryCaps: { hardening: 15, software: 60 },
   // The lowest number of each grade, best first.
   grades: [['A', 90], ['B', 80], ['C', 65], ['D', 50], ['F', 0]],
   // The best grade that is possible while a finding of this severity is open.
@@ -17,9 +20,10 @@ const SEVERITIES = Object.keys(SCORING.weights);
 const worseThan = (a, b) => SEVERITIES.indexOf(a) < SEVERITIES.indexOf(b);
 const severityOf = (finding) => (SEVERITIES.includes(finding.severity) ? finding.severity : 'info');
 const rankOf = (grade) => SCORING.grades.findIndex(([name]) => name === grade);
+const capOf = (category) => SCORING.categoryCaps[category] ?? SCORING.categoryCap;
 
 /** The same issue found twice counts once, at its worst. */
-function dedupe(findings) {
+export function dedupe(findings) {
   const byKey = new Map();
   for (const [index, finding] of findings.entries()) {
     const key = finding.dedupe_key || index;
@@ -36,7 +40,7 @@ function rate(findings) {
     sums.set(category, (sums.get(category) ?? 0) + SCORING.weights[severityOf(finding)]);
   }
   let number = 100;
-  for (const sum of sums.values()) number -= Math.min(sum, SCORING.categoryCap);
+  for (const [category, sum] of sums) number -= Math.min(sum, capOf(category));
   number = Math.max(0, number);
   // The number never says more than the grade allows.
   for (const [severity, ceiling] of Object.entries(SCORING.ceilings)) {
@@ -60,7 +64,8 @@ function nextStep(findings, grade) {
   }
   // best[n] = the most points won back by fixing n findings, and which ones.
   let best = [{ gain: 0, fix: [] }];
-  for (const list of categories.values()) {
+  for (const [category, list] of categories) {
+    const cap = capOf(category);
     list.sort((a, b) => SCORING.weights[severityOf(b)] - SCORING.weights[severityOf(a)]);
     // These must be fixed, whatever the points say: they hold the grade down.
     const must = list.filter((f) => {
@@ -73,7 +78,7 @@ function nextStep(findings, grade) {
     for (let count = 0; count <= list.length; count += 1) {
       if (count > 0) left -= SCORING.weights[severityOf(list[count - 1])];
       if (count < must) continue;
-      const gain = Math.min(sum, SCORING.categoryCap) - Math.min(left, SCORING.categoryCap);
+      const gain = Math.min(sum, cap) - Math.min(left, cap);
       options.push({ count, gain });
     }
     const merged = [];
@@ -89,9 +94,9 @@ function nextStep(findings, grade) {
     }
     best = merged;
   }
-  const current = [...categories.values()].reduce(
-    (total, list) =>
-      total + Math.min(list.reduce((sum, f) => sum + SCORING.weights[severityOf(f)], 0), SCORING.categoryCap),
+  const current = [...categories].reduce(
+    (total, [category, list]) =>
+      total + Math.min(list.reduce((sum, f) => sum + SCORING.weights[severityOf(f)], 0), capOf(category)),
     0,
   );
   const found = best.find((entry) => entry && 100 - (current - entry.gain) >= lowest);

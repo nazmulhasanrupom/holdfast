@@ -3,4 +3,5 @@ data
 test
 .ship
 .git
+scanner
 *.md

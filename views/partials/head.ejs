@@ -7,8 +7,8 @@
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/fonts/bricolage-grotesque/index.css">
   <link rel="stylesheet" href="/fonts/jetbrains-mono/index.css">
-  <link rel="stylesheet" href="/app.css">
-  <script src="/app.js" defer></script>
+  <link rel="stylesheet" href="<%= assets.css %>">
+  <script src="<%= assets.js %>" defer></script>
 </head>
 <body class="<%= user ? 'framed' : 'bare' %>">
 <% if (user) { %>

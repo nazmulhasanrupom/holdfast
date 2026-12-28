@@ -1,14 +1,18 @@
 // The security check engine: who may be checked, the queue, the tools and what they found.
 import { lookup as dnsLookup } from 'node:dns/promises';
-import { isIP } from 'node:net';
+import { createConnection, isIP } from 'node:net';
 import { transaction } from '../db.js';
-import { runHttpChecks } from './http-checks.js';
+import { connect } from '../ssh.js';
+import { ADAPTERS } from './adapters.js';
+import { changeSince } from './report.js';
 import { ScopeError, parseTarget, resolveTarget } from './scope.js';
 import { score } from './score.js';
 
 const LIMITS = {
   running: 2,
   totalMs: 30 * 60_000,
+  // For a check with a slow tool (adapter.slow).
+  slowTotalMs: 45 * 60_000,
   // Per tool; an adapter may ask for less or more with limitMs.
   toolMs: 10 * 60_000,
   // How long a stopped tool may take to end before the check goes on without it.
@@ -18,43 +22,62 @@ const LIMITS = {
 };
 
 export const RATES = { gentle: 5, normal: 15 };
-export const GROUP_LABELS = { web: 'Website checks' };
+export const GROUP_LABELS = {
+  web: 'Website checks',
+  ssh: 'SSH server',
+  tls: 'HTTPS and certificates',
+  ports: 'Open ports',
+  host: 'Server settings',
+  cve: 'Known holes in programs',
+  zap: 'Deep website check (ZAP, slow)',
+};
 
 const SEVERITIES = ['critical', 'high', 'medium', 'low', 'info'];
 
 export const BUSY = 'A check of this target is already running.';
 export const NEEDS_PERMISSION = 'Tick the box to confirm that you own this site or have permission to test it.';
+export const SKIPPED_BUSY = 'The scheduled check was skipped: a check of this target was still running.';
+export const NO_SAVED_PERMISSION =
+  'No permission to test this site is saved. Start a new check by hand and tick the box.';
+const MOVED =
+  'This name no longer points to the server, and no permission to test it is saved. Start a new check by hand and tick the box.';
 const RESTARTED = 'The app restarted during this check.';
-const TOO_LONG = 'The check ran longer than 30 minutes and was stopped.';
+const tooLong = (minutes) =>
+  `The check reached its limit of ${minutes} minutes and was stopped. What was found by then is kept. Pick fewer tool groups to let each one finish.`;
+const notRun = (minutes) => `Not run: the check reached its limit of ${minutes} minutes.`;
 const TOOL_TOO_LONG = 'This tool ran too long and was stopped.';
 const CANCELLED = 'The check was cancelled.';
 const DELETED = 'The check target was deleted.';
 const NO_TARGET = 'This check target no longer exists.';
 const NO_SERVER = 'This server no longer exists.';
 const NO_TOOL = 'Pick at least one tool group.';
-
-/** The built-in web checks. A server or a site name has no scheme: HTTPS is tried first. */
-export const httpAdapter = {
-  id: 'http',
-  label: 'Web checks',
-  group: 'web',
-  applies: () => true,
-  async run({ target, rate, signal, onFinding }) {
-    const options = { rate, signal, onFinding };
-    if (target.scheme) return runHttpChecks(target, options);
-    try {
-      return await runHttpChecks({ ...target, scheme: 'https', port: 443 }, options);
-    } catch (error) {
-      if (!error.expose) throw error;
-      return runHttpChecks({ ...target, scheme: 'http', port: 80 }, options);
-    }
-  },
-};
+const ALL_SKIPPED = 'No tool could run.';
 
 /** A message that is safe to show. Anything else may hold what a tool read, so it is not repeated. */
 const explain = (error, fallback) => (error instanceof ScopeError || error?.expose ? error.message : fallback);
 
 const text = (value, max) => (typeof value === 'string' ? value.slice(0, max) : '');
+
+// A leaked file of these kinds holds, or may hold, passwords and keys.
+const LEAKED = /^exposure:(env$|git$|svn$|dump:)/;
+export const CHANGE_SECRETS = 'Close it first, then change every password and key in it.';
+
+/** Does the port take a connection? Nothing is sent. */
+const portAnswers = (host, port, signal) =>
+  new Promise((resolveProbe) => {
+    if (signal?.aborted) return resolveProbe(false);
+    const socket = createConnection({ host, port });
+    const stop = () => end(false);
+    signal?.addEventListener('abort', stop, { once: true });
+    const end = (answered) => {
+      signal?.removeEventListener('abort', stop);
+      socket.destroy();
+      resolveProbe(answered);
+    };
+    socket.setTimeout(5000, () => end(false));
+    socket.once('connect', () => end(true));
+    socket.once('error', () => end(false));
+  });
 
 /** What a tool reported, cut down to what is stored. Tool output is not trusted. */
 function clean(finding, tool) {
@@ -62,6 +85,8 @@ function clean(finding, tool) {
   if (!title) return null;
   const category = text(finding.category, 50) || 'other';
   const where = text(finding.where_at, 500);
+  const key = text(finding.dedupe_key, 500) || `${tool}:${category}:${title}:${where}`.slice(0, 500);
+  const fix = text(finding.fix, 4000);
   return {
     category,
     severity: SEVERITIES.includes(finding.severity) ? finding.severity : 'info',
@@ -69,15 +94,28 @@ function clean(finding, tool) {
     where,
     evidence: text(finding.evidence, 4096),
     why: text(finding.why, 2000),
-    fix: text(finding.fix, 4000),
+    fix: LEAKED.test(key) ? `${CHANGE_SECRETS}\n${fix}`.trim() : fix,
     cve: text(finding.cve, 100) || null,
-    key: text(finding.dedupe_key, 500) || `${tool}:${category}:${title}:${where}`.slice(0, 500),
+    key,
   };
+}
+
+/** What changed with one check: see changeSince. last is the grade of the finished check before it. */
+export function changeOf(db, scan) {
+  const tools = db.prepare('SELECT tool, state FROM scan_tools WHERE scan_id = ?');
+  const findings = db.prepare('SELECT tool, category, severity, dedupe_key FROM findings WHERE scan_id = ? ORDER BY id');
+  const load = ({ id }) => ({ tools: tools.all(id), findings: findings.all(id) });
+  const earlier = db
+    .prepare(
+      `SELECT id, score_grade FROM scans WHERE target_id = ? AND id < ? AND state IN ('done', 'partial') ORDER BY id DESC`,
+    )
+    .all(scan.target_id, scan.id);
+  return { last: earlier[0]?.score_grade ?? null, ...changeSince(load(scan), earlier.map(load)) };
 }
 
 export function createScans(context) {
   const { db, crypto } = context;
-  const { adapters = [httpAdapter], lookup = dnsLookup, limits: given } = context.scanOptions ?? {};
+  const { adapters = ADAPTERS, lookup = dnsLookup, probe = portAnswers, limits: given } = context.scanOptions ?? {};
   const limits = { ...LIMITS, ...given };
 
   const jobs = new Map(); // targetId -> job
@@ -86,6 +124,7 @@ export function createScans(context) {
 
   // At app start nothing is running.
   const now = Date.now();
+  const cut = db.prepare(`SELECT id FROM scans WHERE state IN ('queued', 'running') AND "trigger" = 'schedule'`).all();
   db.prepare(
     `UPDATE scan_tools SET state = CASE state WHEN 'running' THEN 'failed' ELSE 'cancelled' END, error = ?, finished_at = ?
      WHERE state IN ('pending', 'running')`,
@@ -94,6 +133,7 @@ export function createScans(context) {
     RESTARTED,
     now,
   );
+  for (const { id } of cut) context.mail?.checkEnded(id);
 
   const targetRow = (id) => db.prepare('SELECT * FROM scan_targets WHERE id = ?').get(id);
   const serverRow = (id) => db.prepare('SELECT * FROM servers WHERE id = ?').get(id);
@@ -156,7 +196,8 @@ export function createScans(context) {
     const list = new Map();
     for (const adapter of adapters) {
       if (!list.has(adapter.group)) {
-        list.set(adapter.group, { id: adapter.group, label: GROUP_LABELS[adapter.group] ?? adapter.group, tools: [] });
+        const label = GROUP_LABELS[adapter.group] ?? adapter.group;
+        list.set(adapter.group, { id: adapter.group, label, optIn: Boolean(adapter.optIn), tools: [] });
       }
       list.get(adapter.group).tools.push(adapter.label);
     }
@@ -222,18 +263,26 @@ export function createScans(context) {
     });
     if (needsPermission && !target.attested_at) throw new ScopeError(NEEDS_PERMISSION);
     const rate = RATES[options.rate] ?? RATES.gentle;
-    const full = { ...plan, serverId: target.server_id, name: target.name };
+    const full = {
+      ...plan,
+      serverId: target.server_id,
+      site: options.site,
+      sshPort: server?.port ?? null,
+      name: target.name,
+    };
     const tools = adapters.filter((a) => options.groups.includes(a.group) && a.applies(full));
     if (!tools.length) throw new ScopeError(NO_TOOL);
     const { host, ip, scheme, port } = plan;
     return { target: full, tools, rate, scope: { host, ip, scheme, port, groups: options.groups, rate } };
   }
 
+  /** The last two finished checks stay, however many failed after them: the next one is compared with them. */
   function prune(targetId) {
     db.prepare(
       `DELETE FROM scans WHERE target_id = ? AND state NOT IN ('queued', 'running')
-       AND id NOT IN (SELECT id FROM scans WHERE target_id = ? ORDER BY id DESC LIMIT ?)`,
-    ).run(targetId, targetId, limits.keep);
+       AND id NOT IN (SELECT id FROM scans WHERE target_id = ? ORDER BY id DESC LIMIT ?)
+       AND id NOT IN (SELECT id FROM scans WHERE target_id = ? AND state IN ('done', 'partial') ORDER BY id DESC LIMIT 2)`,
+    ).run(targetId, targetId, limits.keep, targetId);
   }
 
   /** Queues a check. Returns { id }, or { error } with the id of the running one when there is one. */
@@ -281,6 +330,28 @@ export function createScans(context) {
       if (!(error instanceof ScopeError)) console.error(`Could not start a security check: ${error.message}`);
       return { error: explain(error, 'The check could not be started. Check the container log.') };
     }
+  }
+
+  /**
+   * A check that the schedule asks for. One that cannot start leaves a row that says why, and
+   * nothing is sent to the target.
+   */
+  async function startScheduled(targetId) {
+    const result = await startScan(targetId, { trigger: 'schedule' });
+    const target = !closed && result.error && targetRow(targetId);
+    if (!target) return result;
+    const busy = result.error === BUSY;
+    let error = busy ? SKIPPED_BUSY : result.error;
+    if (error === NEEDS_PERMISSION) error = target.server_id ? MOVED : NO_SAVED_PERMISSION;
+    const options = JSON.parse(target.options);
+    // Nothing was looked up, so the name stands for the address.
+    const scope = { host: target.host, ip: target.host, groups: options.groups, rate: RATES[options.rate] ?? RATES.gentle };
+    const { lastInsertRowid } = db
+      .prepare(`INSERT INTO scans (target_id, state, "trigger", scope, error, finished_at) VALUES (?, ?, 'schedule', ?, ?, ?)`)
+      .run(targetId, busy ? 'cancelled' : 'failed', JSON.stringify(scope), error, Date.now());
+    if (!busy) context.mail?.checkEnded(Number(lastInsertRowid));
+    prune(targetId);
+    return { ...result, error };
   }
 
   function pump() {
@@ -345,6 +416,21 @@ export function createScans(context) {
     job.found += 1;
   }
 
+  /** A connection to the server of a target, at the address of this check, with its pinned host key. */
+  async function openSsh(target) {
+    const server = serverRow(target.serverId);
+    if (!server) throw new ScopeError(NO_SERVER);
+    const conn = await connect(
+      { ...server, host: target.ip },
+      {
+        crypto,
+        onHostKey: (key) =>
+          db.prepare('UPDATE servers SET host_key = ? WHERE id = ? AND host_key IS NULL').run(key, server.id),
+      },
+    );
+    return { conn, server };
+  }
+
   async function runTool(job, row, adapter, { target, rate }) {
     db.prepare("UPDATE scan_tools SET state = 'running', started_at = ? WHERE id = ?").run(Date.now(), row.id);
     const own = new AbortController();
@@ -375,10 +461,19 @@ export function createScans(context) {
         if (signal.aborted) give();
         else signal.addEventListener('abort', give, { once: true });
       });
-      const run = (async () => adapter.run({ target, rate, signal, onFinding, conn: null }))();
+      // Refused or no answer after it answered at the start: something now blocks us.
+      const connectSsh = () =>
+        openSsh(target).catch((error) => {
+          if (error.code === 'refused' || error.code === 'timeout') job.sshFailed = true;
+          throw error;
+        });
+      const given = { target, rate, signal, onFinding, scanner: context.scanner, openSsh: connectSsh };
+      const run = (async () => adapter.run(given))();
       const result = await Promise.race([run, abandoned]);
       signal.throwIfAborted();
-      summary = text(result?.summary, 300) || null;
+      // A tool that cannot run here says why. It did not fail.
+      if (result?.skipped) state = 'skipped';
+      summary = text(result?.skipped || result?.summary, 300) || null;
     } catch (error) {
       if (job.cancelled) {
         state = 'cancelled';
@@ -404,9 +499,37 @@ export function createScans(context) {
     );
   }
 
+  /**
+   * Every tool that sends requests to the target from outside runs one after the other: two at once
+   * would give the target twice the chosen rate. Only a tool that works over SSH on the server has
+   * a lane of its own (adapter.lane) and may run beside them.
+   */
+  async function runLanes(job, plan) {
+    const lanes = new Map();
+    for (const row of db.prepare('SELECT id, tool FROM scan_tools WHERE scan_id = ? ORDER BY id').all(job.id)) {
+      const adapter = plan.tools.find((a) => a.id === row.tool);
+      if (!adapter) continue;
+      if (!lanes.has(adapter.lane)) lanes.set(adapter.lane, []);
+      lanes.get(adapter.lane).push([row, adapter]);
+    }
+    const run = async (list) => {
+      for (const [row, adapter] of list) {
+        if (closed || job.reason) break;
+        await runTool(job, row, adapter, plan);
+      }
+    };
+    // Every lane ends before the check does, also when one of them breaks.
+    const ended = await Promise.allSettled([...lanes.values()].map(run));
+    const broken = ended.find((lane) => lane.status === 'rejected');
+    if (broken) throw broken.reason;
+  }
+
   async function runJob(job) {
     let failure = null;
-    const timer = setTimeout(() => abort(job, TOO_LONG), limits.totalMs);
+    const started = Date.now();
+    let minutes = 30;
+    const stopAfter = (ms) => setTimeout(() => abort(job, (job.tooLong = tooLong(minutes))), ms);
+    let timer = stopAfter(limits.totalMs);
     try {
       db.prepare("UPDATE scans SET state = 'running', started_at = ? WHERE id = ?").run(Date.now(), job.id);
       const target = targetRow(job.targetId);
@@ -414,11 +537,21 @@ export function createScans(context) {
       // The name is looked up again now, and the whole check stays on that address.
       const plan = await authorize(target);
       if (closed || job.reason) return finish(job, job.reason);
+      if (plan.tools.some((adapter) => adapter.slow)) {
+        minutes = job.minutes = 45;
+        clearTimeout(timer);
+        timer = stopAfter(limits.slowTotalMs - (Date.now() - started));
+      }
       db.prepare('UPDATE scans SET scope = ? WHERE id = ?').run(JSON.stringify(plan.scope), job.id);
-      for (const row of db.prepare('SELECT id, tool FROM scan_tools WHERE scan_id = ? ORDER BY id').all(job.id)) {
-        if (closed || job.reason) break;
-        const adapter = plan.tools.find((a) => a.id === row.tool);
-        if (adapter) await runTool(job, row, adapter, plan);
+      const { ip, sshPort } = plan.target;
+      // Beside the tools, so that they do not wait for it.
+      const atStart = sshPort ? probe(ip, sshPort, job.controller.signal) : false;
+      await runLanes(job, plan);
+      if ((await atStart) && !closed && !job.cancelled) {
+        const lost = job.sshFailed || !(await probe(ip, sshPort));
+        if (lost && !closed) {
+          db.prepare('UPDATE scans SET scope = ? WHERE id = ?').run(JSON.stringify({ ...plan.scope, sshLost: true }), job.id);
+        }
       }
       failure = job.reason;
     } catch (error) {
@@ -433,6 +566,9 @@ export function createScans(context) {
   /** The end of a run: its state and, when anything ran to the end or was found, its score. */
   function finish(job, failure) {
     if (closed) return;
+    if (failure && failure === job.tooLong) {
+      db.prepare("UPDATE scan_tools SET error = ? WHERE scan_id = ? AND state = 'pending'").run(notRun(job.minutes ?? 30), job.id);
+    }
     finishTools(job.id, 'cancelled');
     const tools = db.prepare('SELECT state FROM scan_tools WHERE scan_id = ?').all(job.id);
     const found = db.prepare('SELECT category, severity, dedupe_key FROM findings WHERE scan_id = ?').all(job.id);
@@ -440,6 +576,11 @@ export function createScans(context) {
     let state = 'done';
     if (job.cancelled) state = 'cancelled';
     else if (failure || tools.some((t) => t.state === 'failed')) state = worked ? 'partial' : 'failed';
+    else if (!worked && tools.some((t) => t.state === 'skipped')) {
+      // Nothing was looked at, so there is nothing to give a grade for.
+      state = 'failed';
+      failure = ALL_SKIPPED;
+    }
     const result = state === 'done' || state === 'partial' ? score(found) : null;
     db.prepare(
       `UPDATE scans SET state = ?, score_number = ?, score_grade = ?, counts = ?, error = ?, finished_at = ? WHERE id = ?`,
@@ -452,6 +593,7 @@ export function createScans(context) {
       Date.now(),
       job.id,
     );
+    if (job.reason !== DELETED) context.mail?.checkEnded(job.id);
     prune(job.targetId);
   }
 
@@ -497,15 +639,19 @@ export function createScans(context) {
     await Promise.all(mine.map(ended));
   }
 
+  /** Stops all checks. Resolves once their tools have ended, so that the scanner is told to stop. */
   function close() {
-    if (closed) return;
+    if (closed) return Promise.resolve();
     closed = true;
-    for (const job of [...jobs.values()]) abort(job, RESTARTED);
+    const all = [...jobs.values()];
+    for (const job of all) abort(job, RESTARTED);
+    return Promise.all(all.map(ended));
   }
 
   return {
     saveTarget,
     startScan,
+    startScheduled,
     cancel,
     removeScan,
     removeTarget,

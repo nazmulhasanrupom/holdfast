@@ -1,10 +1,13 @@
-// One schedule per server, run by croner.
+// One schedule per server for backups and one per target for security checks, run by croner.
+import { randomInt } from 'node:crypto';
 import { Cron } from 'croner';
 
 export const FREQUENCIES = ['daily', 'weekly', 'monthly'];
 export const WEEKDAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
 
 const TIME = /^([01]\d|2[0-3]):([0-5]\d)$/;
+// A scheduled check waits a random time up to this, so that many do not start in the same second.
+const SPREAD_MS = 10 * 60_000;
 
 function knownTimezone(timezone) {
   if (!timezone || timezone.length > 64) return false;
@@ -44,40 +47,95 @@ export function toCron({ frequency, weekday, day, time }) {
   return `${at} * * *`;
 }
 
-export function createScheduler({ db, backups }) {
+/** One timer per id. read gives the saved schedule as JSON, run is what a due time does after delay(). */
+function timers({ what, read, run, delay = () => 0 }) {
   const jobs = new Map();
+  const waiting = new Map();
 
-  function remove(serverId) {
-    jobs.get(serverId)?.stop();
-    jobs.delete(serverId);
+  function remove(id) {
+    jobs.get(id)?.stop();
+    jobs.delete(id);
+    clearTimeout(waiting.get(id));
+    waiting.delete(id);
   }
 
-  /** Reads the saved schedule of a server and replaces its timer. */
-  function apply(serverId) {
-    remove(serverId);
+  function due(id) {
+    const ms = delay();
+    if (!ms) return run(id);
+    clearTimeout(waiting.get(id));
+    const timer = setTimeout(() => {
+      waiting.delete(id);
+      run(id);
+    }, ms);
+    waiting.set(id, timer);
+    timer.unref?.();
+  }
+
+  /** Reads the saved schedule and replaces the timer. */
+  function apply(id) {
+    remove(id);
     try {
-      const row = db.prepare('SELECT schedule FROM backup_settings WHERE server_id = ?').get(serverId);
-      const schedule = row?.schedule ? JSON.parse(row.schedule) : null;
+      const saved = read(id);
+      const schedule = saved ? JSON.parse(saved) : null;
       if (!schedule?.enabled) return;
-      const job = new Cron(toCron(schedule), { timezone: schedule.timezone, catch: true, unref: true }, () => {
-        const { error } = backups.startBackup(serverId, 'schedule');
-        if (error) console.warn(`Scheduled backup of server ${serverId}: ${error}`);
-      });
-      jobs.set(serverId, job);
+      const options = { timezone: schedule.timezone, catch: true, unref: true };
+      jobs.set(id, new Cron(toCron(schedule), options, () => due(id)));
     } catch (error) {
-      console.error(`Could not schedule server ${serverId}: ${error.message}`);
+      console.error(`Could not schedule ${what} ${id}: ${error.message}`);
     }
-  }
-
-  for (const { server_id: id } of db.prepare('SELECT server_id FROM backup_settings WHERE schedule IS NOT NULL').all()) {
-    apply(id);
   }
 
   return {
     apply,
     remove,
-    next: (serverId) => jobs.get(serverId)?.nextRun() ?? null,
-    job: (serverId) => jobs.get(serverId) ?? null,
+    next: (id) => jobs.get(id)?.nextRun() ?? null,
+    job: (id) => jobs.get(id) ?? null,
     stop: () => [...jobs.keys()].forEach(remove),
+  };
+}
+
+export function createScheduler({ db, backups, scans, scanOptions }) {
+  const servers = timers({
+    what: 'server',
+    read: (id) => db.prepare('SELECT schedule FROM backup_settings WHERE server_id = ?').get(id)?.schedule,
+    run(id) {
+      const { error } = backups.startBackup(id, 'schedule');
+      if (error) console.warn(`Scheduled backup of server ${id}: ${error}`);
+    },
+  });
+  const checks = timers({
+    what: 'check target',
+    read: (id) => db.prepare('SELECT schedule FROM scan_targets WHERE id = ?').get(id)?.schedule,
+    delay: scanOptions?.jitter ?? (() => randomInt(SPREAD_MS + 1)),
+    async run(id) {
+      try {
+        const { error } = await scans.startScheduled(id);
+        if (error) console.warn(`Scheduled check of target ${id}: ${error}`);
+      } catch (error) {
+        console.error(`Scheduled check of target ${id} failed (${error.code ?? error.name}).`);
+      }
+    },
+  });
+
+  for (const { server_id: id } of db.prepare('SELECT server_id FROM backup_settings WHERE schedule IS NOT NULL').all()) {
+    servers.apply(id);
+  }
+  for (const { id } of db.prepare('SELECT id FROM scan_targets WHERE schedule IS NOT NULL').all()) checks.apply(id);
+
+  return {
+    ...servers,
+    stop() {
+      servers.stop();
+      checks.stop();
+    },
+    checks: {
+      ...checks,
+      /** Before a server is deleted: its targets go with it. */
+      removeServer(serverId) {
+        for (const { id } of db.prepare('SELECT id FROM scan_targets WHERE server_id = ?').all(serverId)) {
+          checks.remove(id);
+        }
+      },
+    },
   };
 }

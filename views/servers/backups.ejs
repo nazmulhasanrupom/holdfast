@@ -108,31 +108,7 @@
     <div class="field">
       <label class="choice"><input type="checkbox" name="enabled"<% if (schedule.enabled) { %> checked<% } %>>Back up on a schedule</label>
     </div>
-    <div class="field">
-      <label for="frequency">How often</label>
-      <select id="frequency" name="frequency" data-switch>
-        <% for (const value of frequencies) { %><option value="<%= value %>"<% if (schedule.frequency === value) { %> selected<% } %>><%= value[0].toUpperCase() + value.slice(1) %></option><% } %>
-      </select>
-    </div>
-    <div class="field" data-when="weekly">
-      <label for="weekday">Weekday (weekly)</label>
-      <select id="weekday" name="weekday">
-        <% weekdays.forEach((label, value) => { %><option value="<%= value %>"<% if (Number(schedule.weekday) === value) { %> selected<% } %>><%= label %></option><% }) %>
-      </select>
-    </div>
-    <div class="field" data-when="monthly">
-      <label for="day">Day of the month, 1 to 28 (monthly)</label>
-      <input id="day" name="day" type="number" min="1" max="28" value="<%= schedule.day %>">
-    </div>
-    <div class="field">
-      <label for="time">Time</label>
-      <input id="time" name="time" type="time" value="<%= schedule.time %>">
-    </div>
-    <div class="field">
-      <label for="timezone">Time zone</label>
-      <input id="timezone" name="timezone" value="<%= schedule.timezone %>" data-prefill-timezone autocapitalize="none" spellcheck="false" placeholder="Europe/London">
-    </div>
-    <% if (next) { %><p>Next run: <time datetime="<%= next.toISOString() %>"><%= next.toISOString().slice(0, 16).replace('T', ' ') %> UTC</time></p><% } %>
+    <%- include('../partials/schedule-fields') %>
     <button class="button button-secondary" type="submit">Save schedule</button>
   </form>
 </section>
@@ -193,7 +169,8 @@
       <% for (const row of backups) { %>
         <% const at = new Date(row.created_at).toISOString(); %>
         <% const tried = retries.get(row.id); %>
-        <% const stamp = (time) => new Date(time).toISOString().slice(0, 16).replace('T', ' ') + ' UTC'; %>
+        <% const iso = (time) => new Date(time).toISOString(); %>
+        <% const stamp = (time) => iso(time).slice(0, 16).replace('T', ' ') + ' UTC'; %>
         <tr role="row">
           <td role="cell" class="date"><time datetime="<%= at %>"><%= at.slice(0, 16).replace('T', ' ') %> UTC</time></td>
           <td role="cell" class="how" data-label="How"><%= { schedule: 'Schedule', import: 'Imported', safety: 'Safety' }[row.trigger] ?? 'Now' %></td>
@@ -201,8 +178,8 @@
           <td role="cell" class="place" data-label="Place"><%= row.target === 'drive' ? 'Google Drive' : "App's disk" %><% if (row.locked) { %> <span class="note">Locked</span><% } %></td>
           <td role="cell" class="state"><% if (tried.done) { %><span class="status status-ok">Done in <%= tried.done %> parts</span><% } else { %><span class="status <%= states[row.state].style %>"><%= row.trigger === 'import' && row.state === 'running' ? 'Reading the file…' : states[row.state].label %></span><% } %></td>
           <td role="cell" class="detail"><%= row.error %><% if (tried.problems.length) { %><ul><% for (const line of tried.problems) { %><li><%= line %></li><% } %></ul><% } %>
-            <% tried.parts.forEach((part, i) => { %><p><a href="<%= base %>/<%= part.id %>/restore">Part <%= i + 2 %>, <%= stamp(part.created_at) %></a>: <%= part.holds %></p><% }) %>
-            <% if (tried.first) { %><p>Part of the backup of <%= stamp(tried.first.created_at) %>.</p><% } %>
+            <% tried.parts.forEach((part, i) => { %><p><a href="<%= base %>/<%= part.id %>/restore">Part <%= i + 2 %>, <time datetime="<%= iso(part.created_at) %>"><%= stamp(part.created_at) %></time></a>: <%= part.holds %></p><% }) %>
+            <% if (tried.first) { %><p>Part of the backup of <time datetime="<%= iso(tried.first.created_at) %>"><%= stamp(tried.first.created_at) %></time>.</p><% } %>
             <% if (tried.orphan) { %><p>Part of a deleted backup.</p><% } %>
             <% if (partOfAnother(row)) { %><p>Part of another backup.</p><% } %></td>
           <td role="cell" class="download"><% if (row.state === 'done' || row.state === 'partial') { %><div class="actions"><a class="button button-secondary" href="<%= base %>/<%= row.id %>/download">Download</a><a class="button button-secondary" href="<%= base %>/<%= row.id %>/restore">Restore</a></div><% if (row.locked) { %><a class="note" href="<%= base %>/<%= row.id %>/download?locked=1">Download locked file</a><% } %><% } %><% if (tried.retry) { %><form method="post" action="<%= base %>/<%= row.id %>/retry"><div class="actions"><button class="button button-secondary" type="submit"><%= tried.retry.label %></button></div><% if (tried.retry.fetch) { %><p class="hint">Fetches: <%= tried.retry.fetch %></p><% } %></form><% } %></td>

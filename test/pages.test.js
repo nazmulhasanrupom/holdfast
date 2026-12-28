@@ -31,6 +31,14 @@ test('pages and static files', async (t) => {
     assert.equal((await get(url)).status, 200, url);
   }
 
+  const start = await (await get('/setup')).text();
+  for (const [attribute, file] of [['href', 'app.css'], ['src', 'app.js']]) {
+    const [, url] = new RegExp(`${attribute}="(/${file.replace('.', '\\.')}\\?v=[0-9a-f]{10})"`).exec(start);
+    const got = await get(url);
+    assert.equal(got.status, 200, url);
+    assert.match(got.headers.get('cache-control'), /max-age=0/);
+  }
+
   const password = 'correct horse battery';
   const setup = await post('/setup', { username: '<b>x</b>', password, confirm: password, app_url: base });
   const cookies = setup.headers.getSetCookie().map((c) => c.split(';')[0]);

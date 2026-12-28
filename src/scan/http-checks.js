@@ -4,6 +4,7 @@ import https from 'node:https';
 import { isIP } from 'node:net';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { checkServerIdentity } from 'node:tls';
+import { envEvidence, maskCookie } from './mask.js';
 import { isBlockedAddress, sameHost } from './scope.js';
 
 const MAX_RATE = 15;
@@ -63,13 +64,6 @@ const bytesCap = (text, max) => {
 };
 const plain = (text, max) => bytesCap(String(text).replace(/[^\P{Cc}\n\t]/gu, ' '), max);
 
-/** name=value becomes name=*****, the attributes stay. */
-const maskCookie = (cookie) => {
-  const [pair, ...attributes] = cookie.split(';');
-  const at = pair.indexOf('=');
-  return [at > 0 ? `${pair.slice(0, at)}=*****` : '*****', ...attributes].join(';');
-};
-
 /** The response headers as text. Cookie values and query strings are hidden. */
 function headerText(response) {
   const lines = [`HTTP ${response.status}`];
@@ -81,33 +75,6 @@ function headerText(response) {
     }
   }
   return lines.join('\n');
-}
-
-/** Only the key names of a .env file, never a value. */
-function envKeys(body) {
-  const keys = [];
-  let hidden = 0;
-  let quote = null;
-  let pem = false;
-  for (const line of body.split(/\r?\n/)) {
-    if (quote || pem) {
-      if (quote && line.includes(quote)) quote = null;
-      if (line.includes('-----END')) pem = false;
-      continue;
-    }
-    if (!line.trim() || line.trimStart().startsWith('#')) continue;
-    const match = /^\s*(?:export\s+)?([A-Z][A-Z0-9_]{0,63})\s*=(.*)$/.exec(line);
-    if (!match) {
-      hidden += 1;
-      if (line.includes('-----BEGIN')) pem = true;
-      continue;
-    }
-    keys.push(match[1]);
-    const value = match[2].trim();
-    if ((value[0] === '"' || value[0] === "'") && !value.slice(1).includes(value[0])) quote = value[0];
-    else if (value.includes('-----BEGIN') && !value.includes('-----END')) pem = true;
-  }
-  return { keys, hidden };
 }
 
 const looksHtml = (response) =>
@@ -410,11 +377,9 @@ export async function runHttpChecks(target, { rate = DEFAULT_RATE, signal, onFin
 
   const env = await get(base, '/.env', { headers: { range: 'bytes=0-16383' } });
   if (isEnv(env)) {
-    const { keys, hidden } = envKeys(env.body.toString('utf8'));
-    const evidence = [...keys.map((key) => `${key}=*****`), hidden ? `(${hidden} other lines not shown)` : ''].join('\n');
-    report('exposure', 'critical', 'The .env file is public', env.url, evidence,
+    report('exposure', 'critical', 'The .env file is public', env.url, envEvidence(env.body.toString('utf8')),
       'It usually holds passwords and keys that give control of your app and data.',
-      `Block or move the file, then change every secret in it.\n${hide}`, 'env');
+      `Block or move the file.\n${hide}`, 'env');
   }
 
   const svn = await get(base, '/.svn/entries', { headers: { range: PEEK } });

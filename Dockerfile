@@ -5,7 +5,9 @@ RUN npm ci --omit=dev --omit=optional --ignore-scripts && npm cache clean --forc
 COPY src ./src
 COPY views ./views
 COPY public ./public
-RUN mkdir /data && chown node:node /data && chmod 0700 /data
+# /shared holds the scanner's token. It is made here too: whichever container is created first
+# gives the new volume its owner.
+RUN mkdir /data /shared && chown node:node /data /shared && chmod 0700 /data /shared
 USER node
 VOLUME /data
 EXPOSE 8080

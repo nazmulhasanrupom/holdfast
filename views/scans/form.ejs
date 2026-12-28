@@ -32,6 +32,10 @@
 <% for (const group of groups) { %>
       <label><input type="checkbox" name="groups" value="<%= group.id %>"<% if (values.groups.includes(group.id)) { %> checked<% } %>><%= group.label %> <span class="note"><%= group.tools.join(', ') %></span></label>
 <% } %>
+<% if (groups.some((group) => group.optIn)) { %>
+      <p class="hint">The deep website check is slow: it can add 10 minutes. With it, a check may run up to 45 minutes instead of 30.</p>
+<% } %>
+      <p class="hint">SSH server, Server settings and Known holes in programs run only when a server itself is picked. They use its saved login and change nothing.</p>
     </fieldset>
     <fieldset>
       <legend>Speed</legend>
@@ -43,6 +47,7 @@
       <label><input type="checkbox" name="attested" value="yes"<% if (values.attested) { %> checked<% } %>>I own this site or have written permission to test it.</label>
       <p class="hint">Needed for a typed address, and for a site name that does not point to the server.</p>
     </fieldset>
+    <p class="hint">A firewall on the server, such as fail2ban, may block the address of Holdfast after many requests. Backups over SSH then fail for a while. Add the address of Holdfast to "ignoreip" first.</p>
     <p class="notice">Checking a system without permission can be against the law. Holdfast only reads; it changes nothing on the target.</p>
     <div class="actions">
       <button class="button button-primary" type="submit">Start check</button>

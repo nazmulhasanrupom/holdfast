@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import express from 'express';
 import { createBackups } from './backup.js';
@@ -12,6 +14,7 @@ import { createPasswords } from './passwords.js';
 import { createPreflight } from './preflight.js';
 import { createRestores } from './restore.js';
 import { createRetention } from './retention.js';
+import { createScannerClient } from './scan/client.js';
 import { createScans } from './scan/engine.js';
 import { authRoutes } from './routes/auth.js';
 import { backupsRoutes } from './routes/backups.js';
@@ -34,8 +37,14 @@ const CSP = [
   "form-action 'self' https://accounts.google.com",
 ].join('; ');
 
+// A new version of a file gets a new address, so a browser does not keep the old one after an update.
+const versioned = (file) =>
+  `/${file}?v=${createHash('sha256').update(readFileSync(path.join(root, 'public', file))).digest('hex').slice(0, 10)}`;
+const ASSETS = { css: versioned('app.css'), js: versioned('app.js') };
+
 // scanOptions is for tests: { adapters, limits, lookup } of the security check.
-export function createApp({ dataDir, googleEndpoints, googleOptions, scanOptions } = {}) {
+// scannerUrl and scannerTokenFile are for tests too: the defaults fit docker-compose.yml.
+export function createApp({ dataDir, googleEndpoints, googleOptions, scanOptions, scannerUrl, scannerTokenFile } = {}) {
   const db = openDb(dataDir);
   const context = { db, dataDir, googleEndpoints, scanOptions, crypto: loadCrypto(dataDir) };
   context.google = createGoogle(context, googleOptions);
@@ -48,6 +57,7 @@ export function createApp({ dataDir, googleEndpoints, googleOptions, scanOptions
   context.restores = createRestores(context);
   context.imports = createImports(context);
   context.preflight = createPreflight(context);
+  context.scanner = createScannerClient({ url: scannerUrl, tokenFile: scannerTokenFile });
   context.scans = createScans(context);
   context.scheduler = createScheduler(context);
 
@@ -56,6 +66,7 @@ export function createApp({ dataDir, googleEndpoints, googleOptions, scanOptions
   app.set('env', 'production');
   app.set('views', path.join(root, 'views'));
   app.set('view engine', 'ejs');
+  app.locals.assets = ASSETS;
 
   app.use((req, res, next) => {
     res.set({
@@ -117,16 +128,17 @@ export function createApp({ dataDir, googleEndpoints, googleOptions, scanOptions
 
   let open = true;
   function close() {
-    if (!open) return;
+    if (!open) return Promise.resolve();
     open = false;
     context.scheduler.stop();
     context.preflight.close();
     context.restores.close();
     context.imports.close();
     context.backups.close();
-    context.scans.close();
+    const stopped = context.scans.close();
     context.mail.close();
     db.close();
+    return stopped;
   }
 
   Object.assign(app.locals, context);

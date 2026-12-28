@@ -1,0 +1,25 @@
+    <div class="field">
+      <label for="frequency">How often</label>
+      <select id="frequency" name="frequency" data-switch>
+        <% for (const value of frequencies) { %><option value="<%= value %>"<% if (schedule.frequency === value) { %> selected<% } %>><%= value[0].toUpperCase() + value.slice(1) %></option><% } %>
+      </select>
+    </div>
+    <div class="field" data-when="weekly">
+      <label for="weekday">Weekday (weekly)</label>
+      <select id="weekday" name="weekday">
+        <% weekdays.forEach((label, value) => { %><option value="<%= value %>"<% if (Number(schedule.weekday) === value) { %> selected<% } %>><%= label %></option><% }) %>
+      </select>
+    </div>
+    <div class="field" data-when="monthly">
+      <label for="day">Day of the month, 1 to 28 (monthly)</label>
+      <input id="day" name="day" type="number" min="1" max="28" value="<%= schedule.day %>">
+    </div>
+    <div class="field">
+      <label for="time">Time</label>
+      <input id="time" name="time" type="time" value="<%= schedule.time %>">
+    </div>
+    <div class="field">
+      <label for="timezone">Time zone</label>
+      <input id="timezone" name="timezone" value="<%= schedule.timezone %>" data-prefill-timezone autocapitalize="none" spellcheck="false" placeholder="Europe/London">
+    </div>
+    <% if (next) { %><p>Next run: <time datetime="<%= next.toISOString() %>"><%= next.toISOString().slice(0, 16).replace('T', ' ') %> UTC</time></p><% } %>

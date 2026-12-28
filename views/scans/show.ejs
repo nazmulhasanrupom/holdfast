@@ -14,6 +14,8 @@
     <form method="post" action="/checks/targets/<%= target.id %>/start">
       <button class="button button-primary" type="submit">Check again</button>
     </form>
+    <a class="button button-secondary" href="/checks/scans/<%= scan.id %>/report.html">Download report (HTML)</a>
+    <a class="button button-secondary" href="/checks/scans/<%= scan.id %>/report.json">Download report (JSON)</a>
     <form method="post" action="/checks/scans/<%= scan.id %>/delete" data-confirm="Delete this check and its findings?">
       <button class="button button-secondary" type="submit">Delete check</button>
     </form>
@@ -29,6 +31,10 @@
 <% } %>
 <% if (scan.error) { %>
 <p class="notice notice-error" role="alert"><%= scan.error %></p>
+<% } %>
+
+<% if (sshLost) { %>
+<p class="notice notice-error" role="alert"><%= sshLost %></p>
 <% } %>
 
 <% if (counts) { %>
@@ -48,14 +54,89 @@
 <% if (scan.state === 'partial') { %>
   <p class="notice notice-error">Not every tool finished, so the grade may be better than it should be.</p>
 <% } %>
-<% if (next) { %>
-  <h3>To reach grade <%= next.grade %>, fix</h3>
+</section>
+<% } %>
+
+<% if (first && (first.next.length || first.other.length)) { %>
+<section class="card wrap">
+  <h2>Fix these first</h2>
+<% if (first.next.length) { %>
+  <h3>To reach grade <%= first.grade %>, fix</h3>
   <ul>
-<% for (const finding of next.findings) { %>
-    <li><%= finding.title %></li>
+<% for (const finding of first.next) { %>
+    <li><strong><%= finding.title %></strong><% if (finding.fix) { %><br><%= shortFix(finding.fix) %><% } %></li>
 <% } %>
   </ul>
 <% } %>
+<% if (first.other.length) { %>
+  <h3><%= first.next.length ? 'Also serious' : 'Serious problems' %></h3>
+  <ul>
+<% for (const finding of first.other) { %>
+    <li><strong><%= finding.title %></strong><% if (finding.fix) { %><br><%= shortFix(finding.fix) %><% } %></li>
+<% } %>
+  </ul>
+<% } %>
+</section>
+<% } %>
+
+<% if (changes) { %>
+<section class="card wrap">
+  <h2>Since the last check</h2>
+  <p>Compared with the check of <time datetime="<%= since %>"><%= since.slice(0, 16).replace('T', ' ') %> UTC</time>.</p>
+<% if (changes.otherGroups) { %>
+  <p class="notice">The two checks ran other tool groups, so the lists do not tell the whole story.</p>
+<% } %>
+<% if (changes.leftOut.length) { %>
+  <p class="notice">Not compared, because they did not run to their end both times: <%= changes.leftOut.join(', ') %>.</p>
+<% } %>
+<% for (const [heading, list] of [['New since the last check', changes.added], ['Fixed since the last check', changes.fixed]]) { %>
+  <h3><%= heading %> (<%= list.length %>)</h3>
+<% if (list.length) { %>
+  <ul>
+<% for (const finding of list) { %>
+    <li><%= finding.title %><% if (finding.where_at) { %> <span class="note"><%= finding.where_at %></span><% } %></li>
+<% } %>
+  </ul>
+<% } else { %>
+  <p>None.</p>
+<% } %>
+<% } %>
+</section>
+<% } %>
+
+<section class="card">
+  <h2>Repeat this check</h2>
+<% if (!target.server_id) { %>
+<% if (target.attested_at) { const at = new Date(target.attested_at).toISOString(); %>
+  <p><%= target.attested_by ?? 'Someone' %> confirmed on <time datetime="<%= at %>"><%= at.slice(0, 16).replace('T', ' ') %> UTC</time> that you own this site or may test it.</p>
+<% } else { %>
+  <p class="notice">No permission to test this site is saved, so it cannot be repeated. Start a new check by hand and tick the box.</p>
+<% } %>
+<% } %>
+<% if (!mailsOn) { %>
+  <p class="notice">Mails are off, so nothing tells you when this check gets worse. <a href="/settings">Open Settings</a></p>
+<% } %>
+<% if (scheduleError) { %>
+  <p class="notice notice-error" role="alert"><%= scheduleError %></p>
+<% } %>
+  <form method="post" action="/checks/targets/<%= target.id %>/schedule">
+    <div class="field">
+      <label class="choice"><input type="checkbox" name="enabled"<% if (schedule.enabled) { %> checked<% } %>>Repeat this check</label>
+      <p class="hint">Runs with the tool groups and speed of the last start, up to 10 minutes after the set time.</p>
+    </div>
+    <%- include('../partials/schedule-fields') %>
+    <button class="button button-secondary" type="submit">Save schedule</button>
+  </form>
+</section>
+
+<% if (copy) { %>
+<section class="card">
+  <h2>Fix list</h2>
+  <div class="field wide">
+    <label for="fix-list">Titles, places and fixes, ready to copy</label>
+    <textarea id="fix-list" rows="10" readonly><%= copy %></textarea>
+  </div>
+  <button class="button button-secondary" type="button" data-copy="#fix-list">Copy</button>
 </section>
 <% } %>
 
@@ -63,13 +144,14 @@
   <h2>Tools</h2>
   <div class="table-wrap">
     <table>
-      <thead><tr><th>Tool</th><th>State</th><th>Result</th></tr></thead>
+      <thead><tr><th>Tool</th><th>State</th><th>Time</th><th>Result</th></tr></thead>
       <tbody>
 <% for (const tool of tools) { %>
         <tr>
           <td><%= tool.label %></td>
           <td><span class="status <%= tool.status.style %>"><%= tool.status.label %></span></td>
-          <td class="detail"><%= tool.error ?? tool.summary %></td>
+          <td><%= tool.time %></td>
+          <td class="detail"><%= tool.note %></td>
         </tr>
 <% } %>
       </tbody>
@@ -82,7 +164,12 @@
 <% } %>
 <% for (const group of groups) { %>
 <section class="card findings">
+<% if (group.severity === 'info') { %>
+  <details class="folded">
+  <summary><%= group.label %> (<%= group.findings.length %>)</summary>
+<% } else { %>
   <h2><%= group.label %> (<%= group.findings.length %>)</h2>
+<% } %>
 <% for (const finding of group.findings) { %>
   <details>
     <summary><%= finding.title %></summary>
@@ -106,19 +193,33 @@
 <% } %>
   </details>
 <% } %>
+<% if (group.severity === 'info') { %>
+  </details>
+<% } %>
 </section>
 <% } %>
 
 <% if (history.length > 1) { %>
 <section class="card">
-  <details>
-    <summary>All checks of this target (<%= history.length %>)</summary>
-    <ul class="mono">
+  <h2>All checks of this target (<%= history.length %>)</h2>
+  <div class="table-wrap">
+    <table>
+      <thead><tr><th>Date</th><th>State</th><th>Grade</th><th>Number</th><% for (const [, label] of severities) { %><th><%= label %></th><% } %></tr></thead>
+      <tbody>
 <% for (const past of history) { %>
-      <li><a href="/checks/scans/<%= past.id %>"<% if (past.id === scan.id) { %> aria-current="page"<% } %>><% if (past.finished_at) { %><time datetime="<%= new Date(past.finished_at).toISOString() %>"><%= new Date(past.finished_at).toISOString().slice(0, 16).replace('T', ' ') %> UTC</time><% } else { %>Now<% } %></a>: <%= states[past.state].label %><% if (past.score_grade) { %>, grade <%= past.score_grade %> (<%= past.score_number %>)<% } %></li>
+        <tr>
+          <td><a href="/checks/scans/<%= past.id %>"<% if (past.id === scan.id) { %> aria-current="page"<% } %>><% if (past.at) { %><time datetime="<%= past.at %>"><%= past.at.slice(0, 16).replace('T', ' ') %> UTC</time><% } else { %>Now<% } %></a></td>
+          <td><%= states[past.state].label %></td>
+          <td><%= past.grade ?? '' %></td>
+          <td><% if (past.number !== null) { %><%= past.number %> <meter min="0" max="100" low="65" high="80" optimum="100" value="<%= past.number %>"><%= past.number %> of 100</meter><% } %></td>
+<% for (const [severity] of severities) { %>
+          <td><%= past.counts?.[severity] ?? '' %></td>
 <% } %>
-    </ul>
-  </details>
+        </tr>
+<% } %>
+      </tbody>
+    </table>
+  </div>
 </section>
 <% } %>
 <%- include('../partials/foot') %>

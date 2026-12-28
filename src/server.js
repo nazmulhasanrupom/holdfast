@@ -25,9 +25,9 @@ let stopping = false;
 function stop() {
   if (stopping) return;
   stopping = true;
+  let closing = null;
   const finish = () => {
-    close();
-    process.exit(0);
+    closing ??= close().finally(() => process.exit(0));
   };
   server.close(finish);
   server.closeIdleConnections();

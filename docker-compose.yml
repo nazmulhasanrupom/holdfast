@@ -8,12 +8,42 @@ services:
       - "8080"
     volumes:
       - server-manager-data:/data
+      # The token of the scanner. The app works without the scanner, so it does not wait for it.
+      - server-manager-scanner:/shared:ro
     restart: unless-stopped
     init: true
     security_opt:
       - no-new-privileges:true
     stop_grace_period: 15s
 
+  # Runs the scan tools, apart from the app and its data. Never publish its port.
+  scanner:
+    build: ./scanner
+    container_name: server-manager-scanner
+    expose:
+      - "8090"
+    volumes:
+      - server-manager-scanner:/shared
+      # Trivy's list of known holes, about 2 GB. It is downloaded here, at most once a day.
+      - server-manager-trivy:/trivy
+    restart: unless-stopped
+    init: true
+    read_only: true
+    tmpfs:
+      # The package files of a server (at most 80 MB a check, two at once) and the tools' own files.
+      - /tmp:size=512m,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 2g
+    pids_limit: 512
+    stop_grace_period: 15s
+
 volumes:
   server-manager-data:
     name: server-manager-data
+  server-manager-scanner:
+    name: server-manager-scanner
+  server-manager-trivy:
+    name: server-manager-trivy

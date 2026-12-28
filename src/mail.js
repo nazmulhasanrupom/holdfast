@@ -6,6 +6,7 @@ import { savedSettings } from './backup.js';
 import { sha256 } from './crypto.js';
 import { getSetting, setSetting } from './db.js';
 import { GoogleError, retryable } from './google.js';
+import { changeOf } from './scan/engine.js';
 
 const MINUTE = 60_000;
 const DAY = 24 * 60 * MINUTE;
@@ -225,6 +226,48 @@ export function createMail(context) {
     }
   }
 
+  /** The text of a message about a security check: names, grades and numbers only, never what was found. */
+  const checkText = (scanId, lines) => [...lines, '', `${getSetting(db, 'app_url')}/checks/scans/${scanId}`, ''].join('\n');
+
+  /** A security check has ended. Only a scheduled one that failed or got worse makes a message. */
+  function checkEnded(scanId) {
+    try {
+      const scan = db
+        .prepare('SELECT scans.*, scan_targets.name FROM scans JOIN scan_targets ON scan_targets.id = scans.target_id WHERE scans.id = ?')
+        .get(scanId);
+      if (scan?.trigger !== 'schedule') return;
+      const name = oneLine(scan.name, 100);
+      if (scan.state === 'failed') {
+        const lines = [`The scheduled security check of "${name}" failed.`, '', 'Open the link below to see why.'];
+        return queue(`check:${scanId}`, `Security check failed: ${name}`, checkText(scanId, lines));
+      }
+      if (scan.state !== 'done' && scan.state !== 'partial') return;
+      const change = changeOf(db, scan);
+      if (!change.added.length && !change.worse) return;
+      const first = change.last === null;
+      const before = change.before ?? change.last;
+      const after = change.after ?? scan.score_grade;
+      const counts = JSON.parse(scan.counts);
+      const lines = [
+        `The scheduled security check of "${name}" ${first ? 'found serious problems' : 'found that it got worse'}.`,
+        '',
+        first ? `Grade: ${after} (first check)` : `Grade: was ${before}, now ${after}`,
+        `New critical or high findings: ${change.added.length}`,
+        `Findings now: ${counts.critical} critical, ${counts.high} high, ${counts.medium} medium, ${counts.low} low, ${counts.info} information`,
+      ];
+      if (!first && (before !== change.last || after !== scan.score_grade)) {
+        lines.push('Not every tool ran both times, so the two grades cover only the tools that did.');
+      }
+      queue(
+        `check:${scanId}`,
+        `Security check ${first ? 'found problems' : 'got worse'}: ${name}`,
+        checkText(scanId, lines),
+      );
+    } catch (error) {
+      console.error(`Could not make a message about security check ${scanId}: ${error.message}`);
+    }
+  }
+
   function driveExpired(serverId) {
     try {
       const server = db.prepare('SELECT name FROM servers WHERE id = ?').get(serverId);
@@ -315,11 +358,13 @@ export function createMail(context) {
   return {
     recipient,
     enabled,
+    ready,
     problem,
     save,
     connected,
     disconnect,
     backupEnded,
+    checkEnded,
     driveExpired,
     sendTest,
     checkAccess,

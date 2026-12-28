@@ -346,3 +346,11 @@ pre {
 .checklist p { margin: 0.25rem 0 0; }
 .checklist strong { margin-left: 0.5rem; }
 .checklist details, .checklist form { margin-top: 0.6rem; }
+
+.wrap, .page-header h1, .page-header .mono { overflow-wrap: anywhere; }
+.wrap li { margin-bottom: 0.4rem; }
+.field.wide { max-width: none; }
+.findings .folded > summary { font-size: 1.25rem; }
+.findings .folded details:first-of-type { margin-top: 0.75rem; }
+meter { width: 6rem; vertical-align: middle; }
+.backups .download > * + form { margin-top: 0.5rem; }

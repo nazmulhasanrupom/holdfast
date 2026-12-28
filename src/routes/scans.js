@@ -1,8 +1,22 @@
 import { Router } from 'express';
 import { field } from '../auth.js';
-import { BUSY, RATES } from '../scan/engine.js';
+import { BUSY, NO_SAVED_PERMISSION, RATES, SKIPPED_BUSY, changeOf } from '../scan/engine.js';
+import {
+  REPORT_CSP,
+  SEVERITIES,
+  SSH_LOST,
+  buildReport,
+  compare,
+  fixFirst,
+  fixList,
+  htmlReport,
+  reportName,
+  shortFix,
+  toolReport,
+  trend,
+} from '../scan/report.js';
 import { ScopeError } from '../scan/scope.js';
-import { score } from '../scan/score.js';
+import { FREQUENCIES, WEEKDAYS, checkSchedule } from '../scheduler.js';
 import { list } from './backups.js';
 import { findServer } from './servers.js';
 
@@ -22,15 +36,17 @@ const TOOL_STATES = {
   failed: { style: 'status-error', label: 'Failed' },
   skipped: { style: '', label: 'Skipped' },
   cancelled: { style: '', label: 'Stopped' },
+  unused: { style: '', label: 'Not run' },
+  unpicked: { style: '', label: 'Not picked' },
 };
 
-const SEVERITIES = [
-  ['critical', 'Critical'],
-  ['high', 'High'],
-  ['medium', 'Medium'],
-  ['low', 'Low'],
-  ['info', 'Information'],
-];
+const TRENDS = {
+  worse: { style: 'status-error', label: 'Worse' },
+  better: { style: 'status-ok', label: 'Better' },
+  same: { style: '', label: 'Same' },
+};
+
+const NEW_SCHEDULE = { enabled: false, frequency: 'daily', weekday: 1, day: 1, time: '03:00', timezone: '' };
 
 const UNREADABLE = 'This evidence cannot be read.';
 
@@ -42,7 +58,7 @@ function elapsed(ms) {
 const active = (scan) => scan.state === 'queued' || scan.state === 'running';
 
 export function scansRoutes(context) {
-  const { db, crypto, scans } = context;
+  const { db, crypto, scans, scheduler, mail } = context;
   const router = Router();
 
   const byId = (sql, id) => (/^\d{1,15}$/.test(id) ? db.prepare(sql).get(Number(id)) : undefined);
@@ -57,14 +73,32 @@ export function scansRoutes(context) {
 
   const toolRows = (scanId) => db.prepare('SELECT * FROM scan_tools WHERE scan_id = ? ORDER BY id').all(scanId);
 
+  /** The newest check of a target that was not skipped. */
+  const latestOf = (targetId) =>
+    db.prepare('SELECT * FROM scans WHERE target_id = ? AND error IS NOT ? ORDER BY id DESC LIMIT 1').get(targetId, SKIPPED_BUSY);
+
   router.get('/checks', (req, res) => {
+    const graded = db.prepare(
+      `SELECT * FROM scans WHERE target_id = ? AND state IN ('done', 'partial') ORDER BY id DESC LIMIT 1`,
+    );
     const targets = db
       .prepare(
-        `SELECT t.id, t.name, s.id AS scan_id, s.state, s.score_grade, s.score_number, s.started_at, s.finished_at
-         FROM scan_targets t LEFT JOIN scans s ON s.id = (SELECT MAX(id) FROM scans WHERE target_id = t.id)
+        `SELECT t.id, t.name, s.id AS scan_id, s.state, s.started_at, s.finished_at
+         FROM scan_targets t LEFT JOIN scans s
+           ON s.id = (SELECT MAX(id) FROM scans WHERE target_id = t.id AND error IS NOT ?)
          ORDER BY COALESCE(s.id, 0) DESC, t.id DESC`,
       )
-      .all();
+      .all(SKIPPED_BUSY)
+      .map((target) => {
+        const scan = graded.get(target.id);
+        const trend = scan && changeOf(db, scan).trend;
+        return {
+          ...target,
+          grade: scan ? `${scan.score_grade} (${scan.score_number})` : null,
+          trend: trend ? TRENDS[trend] : null,
+          next: scheduler.checks.next(target.id),
+        };
+      });
     res.render('scans/index', { title: 'Security check', targets, states: STATES });
   });
 
@@ -83,12 +117,21 @@ export function scansRoutes(context) {
     });
   }
 
+  /** The groups saved for the check of a server itself. */
+  function savedGroups(server) {
+    const saved =
+      server &&
+      db.prepare(`SELECT options FROM scan_targets WHERE server_id = ? AND json_extract(options, '$.site') IS NULL`).get(server.id);
+    return saved ? JSON.parse(saved.options).groups : [];
+  }
+
   router.get('/checks/new', (req, res) => {
     const server = typeof req.query.server === 'string' ? findServer(db, req.query.server) : undefined;
     formPage(res, 200, {
       pick: server ? `${server.id}` : '',
       url: '',
-      groups: scans.groups().map((g) => g.id),
+      // A slow group is off, unless the last check of this server had it.
+      groups: scans.groups().filter((g) => !g.optIn || savedGroups(server).includes(g.id)).map((g) => g.id),
       rate: 'gentle',
       attested: false,
     });
@@ -142,6 +185,7 @@ export function scansRoutes(context) {
   router.post(
     '/checks/targets/:id/delete',
     withTarget(async (req, res, target) => {
+      scheduler.checks.remove(target.id);
       await scans.removeTarget(target.id);
       res.flash('success', `The checks of ${target.name} were deleted.`);
       res.redirect(303, '/checks');
@@ -165,12 +209,13 @@ export function scansRoutes(context) {
 
   router.get('/checks/scans/:id/state', withScan((req, res, scan) => res.json(pollState(scan))));
 
-  router.get(
-    '/checks/scans/:id',
-    withScan((req, res, scan) => {
-      const target = db.prepare('SELECT * FROM scan_targets WHERE id = ?').get(scan.target_id);
-      const findings = db.prepare('SELECT * FROM findings WHERE scan_id = ? ORDER BY id').all(scan.id);
-      const show = (row) => {
+  const targetOf = (scan) => db.prepare('SELECT * FROM scan_targets WHERE id = ?').get(scan.target_id);
+
+  function findingsOf(scanId) {
+    return db
+      .prepare('SELECT * FROM findings WHERE scan_id = ? ORDER BY id')
+      .all(scanId)
+      .map((row) => {
         let evidence = null;
         try {
           if (row.evidence_enc) evidence = crypto.decrypt(row.evidence_enc);
@@ -178,31 +223,124 @@ export function scansRoutes(context) {
           evidence = UNREADABLE;
         }
         return { ...row, evidence };
-      };
-      const scored = scan.score_grade !== null;
-      res.render('scans/show', {
-        title: target.name,
+      });
+  }
+
+  /** The last finished check of the same target before this one, or null. */
+  function previousOf(scan) {
+    const earlier = db
+      .prepare(
+        `SELECT * FROM scans WHERE target_id = ? AND id < ? AND state IN ('done', 'partial') ORDER BY id DESC LIMIT 1`,
+      )
+      .get(scan.target_id, scan.id);
+    if (!earlier) return null;
+    return {
+      scan: earlier,
+      findings: db.prepare('SELECT * FROM findings WHERE scan_id = ? ORDER BY id').all(earlier.id),
+      tools: toolRows(earlier.id),
+      groups: JSON.parse(earlier.scope).groups,
+    };
+  }
+
+  function showPage(res, status, scan, { form = null, error = null } = {}) {
+    const target = targetOf(scan);
+    const findings = findingsOf(scan.id);
+    const rows = toolRows(scan.id);
+    const scope = JSON.parse(scan.scope);
+    const scored = scan.score_grade !== null;
+    const finished = scan.state === 'done' || scan.state === 'partial';
+    const previous = finished ? previousOf(scan) : null;
+    res.status(status).render('scans/show', {
+      title: target.name,
+      schedule: form ?? (target.schedule ? JSON.parse(target.schedule) : NEW_SCHEDULE),
+      scheduleError: error,
+      next: scheduler.checks.next(target.id),
+      frequencies: FREQUENCIES,
+      weekdays: WEEKDAYS,
+      mailsOn: mail.ready(),
+      target,
+      scan,
+      scope,
+      state: STATES[scan.state],
+      active: active(scan),
+      poll: pollState(scan),
+      tools: toolReport(rows, { offered: scans.groups(), picked: scope.groups, label: scans.toolLabel }).map((t) => ({
+        ...t,
+        status: TOOL_STATES[t.state],
+        time: t.seconds === null ? '' : elapsed(t.seconds * 1000),
+      })),
+      severities: SEVERITIES,
+      groups: SEVERITIES.map(([severity, label]) => ({
+        severity,
+        label,
+        findings: findings.filter((f) => f.severity === severity),
+      })).filter((group) => group.findings.length),
+      counts: scored ? JSON.parse(scan.counts) : null,
+      first: scored ? fixFirst(findings) : null,
+      copy: scored ? fixList(findings) : '',
+      shortFix,
+      sshLost: scope.sshLost ? SSH_LOST : null,
+      changes: previous && compare({ findings, tools: rows, groups: scope.groups }, previous, scans.toolLabel),
+      since: previous && new Date(previous.scan.finished_at).toISOString(),
+      history: trend(
+        db.prepare('SELECT * FROM scans WHERE target_id = ? ORDER BY id DESC').all(target.id),
+      ),
+      states: STATES,
+      elapsed: scan.started_at && scan.finished_at ? elapsed(scan.finished_at - scan.started_at) : null,
+    });
+  }
+
+  router.get('/checks/scans/:id', withScan((req, res, scan) => showPage(res, 200, scan)));
+
+  router.post(
+    '/checks/targets/:id/schedule',
+    withTarget((req, res, target) => {
+      const body = req.body ?? {};
+      const enabled = body.enabled === 'on';
+      const { schedule, error } = checkSchedule({ ...body, enabled });
+      const old = target.schedule ? JSON.parse(target.schedule) : null;
+      // A typed address is only checked with the saved permission of who may give it.
+      const refused = !target.server_id && !target.attested_at ? NO_SAVED_PERMISSION : null;
+      const problem = enabled ? (refused ?? error) : null;
+      const scan = latestOf(target.id);
+      if (problem) {
+        if (scan) return showPage(res, 400, scan, { form: { ...schedule, ...body, enabled }, error: problem });
+        res.flash('error', problem);
+        return res.redirect(303, '/checks');
+      }
+      // Switching off works even when the other fields are not filled in.
+      const next = schedule ?? (old && { ...old, enabled: false });
+      db.prepare('UPDATE scan_targets SET schedule = ? WHERE id = ?').run(next ? JSON.stringify(next) : null, target.id);
+      scheduler.checks.apply(target.id);
+      res.flash('success', enabled ? 'Schedule saved.' : 'Schedule is off.');
+      res.redirect(303, scan ? `/checks/scans/${scan.id}` : '/checks');
+    }),
+  );
+
+  router.get(
+    '/checks/scans/:id/report.:format',
+    withScan((req, res, scan, next) => {
+      const { format } = req.params;
+      if (format !== 'html' && format !== 'json') return next();
+      if (active(scan)) {
+        res.flash('error', 'The report is there when the check has ended.');
+        return res.redirect(303, `/checks/scans/${scan.id}`);
+      }
+      const target = targetOf(scan);
+      const report = buildReport({
         target,
         scan,
-        scope: JSON.parse(scan.scope),
-        state: STATES[scan.state],
-        active: active(scan),
-        poll: pollState(scan),
-        tools: toolRows(scan.id).map((t) => ({ ...t, label: scans.toolLabel(t.tool), status: TOOL_STATES[t.state] })),
-        severities: SEVERITIES,
-        groups: SEVERITIES.map(([severity, label]) => ({
-          severity,
-          label,
-          findings: findings.filter((f) => f.severity === severity).map(show),
-        })).filter((group) => group.findings.length),
-        counts: scored ? JSON.parse(scan.counts) : null,
-        next: scored ? score(findings).next : null,
-        history: db
-          .prepare('SELECT id, state, score_grade, score_number, finished_at FROM scans WHERE target_id = ? ORDER BY id DESC')
-          .all(target.id),
-        states: STATES,
-        elapsed: scan.started_at && scan.finished_at ? elapsed(scan.finished_at - scan.started_at) : null,
+        findings: findingsOf(scan.id),
+        rows: toolRows(scan.id),
+        offered: scans.groups(),
+        label: scans.toolLabel,
+        previous: previousOf(scan),
       });
+      res.attachment(reportName(target.name, scan.finished_at, format));
+      res.set({ 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' });
+      if (format === 'json') return res.type('json').send(JSON.stringify(report, null, 2));
+      res.set('Content-Security-Policy', REPORT_CSP);
+      res.type('html').send(htmlReport(report));
     }),
   );
 

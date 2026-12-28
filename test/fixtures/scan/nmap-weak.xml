@@ -1,0 +1,58 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE nmaprun>
+<?xml-stylesheet href="file:///usr/bin/../share/nmap/nmap.xsl" type="text/xsl"?>
+<!-- Nmap 7.93 scan initiated Mon Dec 28 08:52:17 2026 as: nmap -sT -Pn -n -&#45;unprivileged -p 1,3-4,6-7 -&#45;max-rate 15 -&#45;max-retries 1 -sV -&#45;version-light -&#45;script ssl-cert,ssh2-enum-algos,redis-info,mongodb-info,memcached-info,mysql-info,docker-version -oX - 172.22.0.2 -->
+<nmaprun scanner="nmap" args="nmap -sT -Pn -n -&#45;unprivileged -p 1,3-4,6-7 -&#45;max-rate 15 -&#45;max-retries 1 -sV -&#45;version-light -&#45;script ssl-cert,ssh2-enum-algos,redis-info,mongodb-info,memcached-info,mysql-info,docker-version -oX - 172.22.0.2" start="1798447937" startstr="Mon Dec 28 08:52:17 2026" version="7.93" xmloutputversion="1.05">
+<scaninfo type="connect" protocol="tcp" numservices="1018" services="1,3-4,6-7"/>
+<verbose level="0"/>
+<debugging level="0"/>
+<host starttime="1798447937" endtime="1798448017"><status state="up" reason="user-set" reason_ttl="0"/>
+<address addr="172.22.0.2" addrtype="ipv4"/>
+<hostnames>
+</hostnames>
+<ports><extraports state="closed" count="1015">
+<extrareasons reason="conn-refused" count="1015" proto="tcp" ports="1,3-4,6-7"/>
+</extraports>
+<port protocol="tcp" portid="80"><state state="open" reason="syn-ack" reason_ttl="0"/><service name="http" product="nginx" version="1.22.1" method="probed" conf="10"><cpe>cpe:/a:igor_sysoev:nginx:1.22.1</cpe></service></port>
+<port protocol="tcp" portid="443"><state state="open" reason="syn-ack" reason_ttl="0"/><service name="http" product="nginx" version="1.22.1" tunnel="ssl" method="probed" conf="10"><cpe>cpe:/a:igor_sysoev:nginx:1.22.1</cpe></service><script id="ssl-cert" output="Subject: commonName=old.weak.test&#xa;Issuer: commonName=old.weak.test&#xa;Public Key type: rsa&#xa;Public Key bits: 2048&#xa;Signature Algorithm: sha256WithRSAEncryption&#xa;Not valid before: 2026-12-28T08:47:33&#xa;Not valid after:  2026-12-27T08:47:33&#xa;MD5:   c4baf15b294817a5b2b8736ce5974b26&#xa;SHA-1: a4b65a93676c8da6da27a8368afcd75785c2eb7b"><table key="subject">
+<elem key="commonName">old.weak.test</elem>
+</table>
+<table key="issuer">
+<elem key="commonName">old.weak.test</elem>
+</table>
+<table key="pubkey">
+<elem key="type">rsa</elem>
+<elem key="bits">2048</elem>
+<elem key="exponent">65537</elem>
+</table>
+<elem key="sig_algo">sha256WithRSAEncryption</elem>
+<table key="validity">
+<elem key="notBefore">2026-12-28T08:47:33</elem>
+<elem key="notAfter">2026-12-27T08:47:33</elem>
+</table>
+<elem key="md5">c4baf15b294817a5b2b8736ce5974b26</elem>
+<elem key="sha1">a4b65a93676c8da6da27a8368afcd75785c2eb7b</elem>
+</script></port>
+<port protocol="tcp" portid="6379"><state state="open" reason="syn-ack" reason_ttl="0"/><service name="redis" product="Redis key-value store" version="7.0.15" extrainfo="64 bits" method="probed" conf="10"><cpe>cpe:/a:redislabs:redis:7.0.15</cpe><cpe>cpe:/a:redis:redis:7.0.15</cpe></service><script id="redis-info" output="&#xa;  Version: 7.0.15&#xa;  Operating System: Linux 7.3.6-arch1-2 x86_64&#xa;  Architecture: 64 bits&#xa;  Process ID: 8&#xa;  Used CPU (sys): 0.137939&#xa;  Used CPU (user): 0.170960&#xa;  Connected clients: 1&#xa;  Connected slaves: 0&#xa;  Used memory: 919.38K&#xa;  Role: master&#xa;  Bind addresses: &#xa;    0.0.0.0&#xa;  Client connections: &#xa;    172.22.0.3"><elem key="Version">7.0.15</elem>
+<elem key="Operating System">Linux 7.3.6-arch1-2 x86_64</elem>
+<elem key="Architecture">64 bits</elem>
+<elem key="Process ID">8</elem>
+<elem key="Used CPU (sys)">0.137939</elem>
+<elem key="Used CPU (user)">0.170960</elem>
+<elem key="Connected clients">1</elem>
+<elem key="Connected slaves">0</elem>
+<elem key="Used memory">919.38K</elem>
+<elem key="Role">master</elem>
+<table key="Bind addresses">
+<elem>0.0.0.0</elem>
+</table>
+<table key="Client connections">
+<elem>172.22.0.3</elem>
+</table>
+</script></port>
+</ports>
+<times srtt="265" rttvar="63" to="100000"/>
+</host>
+<runstats><finished time="1798448017" timestr="Mon Dec 28 08:53:37 2026" summary="Nmap done at Mon Dec 28 08:53:37 2026; 1 IP address (1 host up) scanned in 80.21 seconds" elapsed="80.21" exit="success"/><hosts up="1" down="0" total="1"/>
+</runstats>
+</nmaprun>

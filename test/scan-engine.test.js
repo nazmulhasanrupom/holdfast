@@ -5,6 +5,7 @@ import path from 'node:path';
 import { describe, test } from 'node:test';
 import { loadCrypto } from '../src/crypto.js';
 import { openDb } from '../src/db.js';
+import { ADAPTERS } from '../src/scan/adapters.js';
 import { BUSY, NEEDS_PERMISSION, createScans } from '../src/scan/engine.js';
 import { ScopeError } from '../src/scan/scope.js';
 
@@ -204,11 +205,22 @@ test('a tool that runs too long and ignores its signal is left behind', async (t
 
 test('the whole check has a time limit', async (t) => {
   const gate = gated();
-  const { typed, run, tools } = setup(t, { adapters: [quick, gate.adapter], limits: { totalMs: 60 } });
+  const later = adapter('later', async () => ({}));
+  const { db, typed, run, tools } = setup(t, { adapters: [quick, gate.adapter, later], limits: { totalMs: 60 } });
   const scan = await run(await typed());
   assert.equal(scan.state, 'partial');
-  assert.match(scan.error, /30 minutes/);
-  assert.deepEqual(tools(scan.id).map((r) => r.state), ['done', 'failed']);
+  assert.match(scan.error, /30 minutes.*found by then is kept/);
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM findings').get().n, 1);
+  assert.deepEqual(tools(scan.id).map((r) => r.state), ['done', 'failed', 'cancelled']);
+  assert.match(tools(scan.id)[2].error, /Not run/);
+});
+
+test('every tool that reaches the target from outside runs in one lane, in a fixed order', () => {
+  assert.deepEqual(
+    ADAPTERS.filter((a) => !a.lane).map((a) => a.id),
+    ['http', 'ssh-audit', 'testssl', 'nmap', 'nuclei', 'nikto', 'zap'],
+  );
+  assert.deepEqual(ADAPTERS.filter((a) => a.lane).map((a) => [a.id, a.lane]), [['lynis', 'ssh'], ['trivy', 'ssh']]);
 });
 
 test('a tool that crashes makes the check partial, and its error is not repeated', async (t) => {
@@ -275,4 +287,55 @@ test('deleting a server stops its checks', async (t) => {
   assert.equal(row(id).state, 'failed');
   db.prepare('DELETE FROM servers WHERE id = ?').run(serverId);
   assert.equal(db.prepare('SELECT COUNT(*) AS n FROM scan_targets').get().n, 0);
+});
+
+test('a tool that works over SSH runs beside the others, and cancel and restart cover both', async (t) => {
+  const events = [];
+  let release;
+  const held = new Promise((resolve) => (release = resolve));
+  const waits = (id, extra) => ({
+    ...adapter(id, ({ signal }) => {
+      events.push(id);
+      return new Promise((resolve, reject) => {
+        held.then(resolve);
+        signal.addEventListener('abort', () => reject(signal.reason));
+      });
+    }),
+    ...extra,
+  });
+  const lanes = [waits('first'), waits('onserver', { lane: 'ssh' }), waits('second')];
+  const dataDir = mkdtempSync(path.join(tmpdir(), 'sm-scan-'));
+  const { scans, typed, tools } = setup(t, { adapters: lanes, dataDir });
+  const target = await typed();
+  const { id } = await scans.startScan(target);
+  while (events.length < 2) await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(events, ['first', 'onserver']);
+  assert.deepEqual(tools(id).map((row) => row.state), ['running', 'running', 'pending']);
+  scans.cancel(id);
+  await scans.wait(id);
+  assert.deepEqual(tools(id).map((row) => row.state), ['cancelled', 'cancelled', 'cancelled']);
+  assert.deepEqual(events, ['first', 'onserver']);
+
+  // Both lanes are marked when the app stops in the middle.
+  const next = await scans.startScan(target);
+  while (events.length < 4) await new Promise((resolve) => setImmediate(resolve));
+  scans.close();
+  const again = setup(t, { adapters: lanes, dataDir });
+  assert.deepEqual(again.tools(next.id).map((row) => row.state), ['failed', 'failed', 'cancelled']);
+  release();
+  assert.equal((await again.run(target)).state, 'done');
+});
+
+test('close waits until a stopped tool has ended', async (t) => {
+  let cleaned = false;
+  const slow = adapter('slow', ({ signal }) =>
+    new Promise((_, reject) => {
+      // As the scanner client does: it first tells the scanner to stop.
+      signal.addEventListener('abort', () => setTimeout(() => ((cleaned = true), reject(signal.reason)), 20));
+    }));
+  const { scans, typed } = setup(t, { adapters: [slow], limits: { graceMs: 1000 } });
+  await scans.startScan(await typed(), { user: 'admin' });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  await scans.close();
+  assert.equal(cleaned, true);
 });
