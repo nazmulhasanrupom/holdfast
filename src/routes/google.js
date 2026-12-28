@@ -197,7 +197,7 @@ export function googleRoutes({ db, crypto, google, imports, mail }) {
 
   const open = (req, res, next) => {
     res.locals.user = null;
-    res.set('Cache-Control', 'no-store');
+    res.set('Cache-Control', 'no-store, no-transform');
     next();
   };
 

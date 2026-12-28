@@ -220,8 +220,9 @@ Emails, DNS records, SSL certificates and cron jobs. Set these up in Site Tools.
 ### Security check on shared hosting
 
 Other customers use the same server, so the server itself cannot be checked, only your sites.
-A site is offered when the name of its folder is a domain name. Only the website, HTTPS and deep
-website checks run. A site behind a CDN points to another address, so it needs the permission box.
+A site is offered when the name of its folder is a domain name. Only the website, HTTPS, deep
+website and WordPress checks run (see [WordPress break-in check](#wordpress-break-in-check)). A site behind
+a CDN points to another address, so it needs the permission box.
 For a typed address on the same server, the port scan is left out.
 
 ## Undo a restore
@@ -303,8 +304,10 @@ can be against the law.
 | ssh-audit | Weak SSH settings | Yes |
 | Lynis | Weak server settings | Yes |
 | Trivy | Programs with known holes | Yes |
+| WordPress break-in check | PHP files in uploads, changed files, known holes, new administrators, forms that take files | Yes, or one of its sites |
 
 "Needs an added server" means the server itself is picked, not one of its sites.
+The WordPress check also runs for one site of a server.
 
 ### Speed and time
 
@@ -318,12 +321,16 @@ marked partly done. The very first check also downloads Trivy's list.
 One check per target runs at a time, and two checks in all. More wait their turn.
 A check stops after 30 minutes, or 45 with ZAP. You can cancel it at any time.
 
+The WordPress check has 12 minutes in all. What did not fit is listed under "Not checked".
+
+Nikto sends about 1200 requests, one at a time: about 4 minutes at Gentle, and up to 10 when the site takes 0.4 seconds or more for each answer. The "Not checked" list of a check names everything that was not looked at.
+
 ### The grade
 
 Each check starts at 100 points. A critical finding takes off 25, high 12, medium 5 and low 1.
 The same problem found by two tools counts once.
 One kind of problem takes off at most 40 points (server settings at most 15,
-known holes in programs at most 60).
+known holes in programs and signs of a break-in at most 60).
 
 A is 90 or more, B 80, C 65, D 50, below that F.
 With a critical finding open the grade is D at best. With a high one it is B at best.
@@ -346,16 +353,67 @@ Passwords and keys found in files are masked, and the evidence is stored encrypt
 
 ### What it reads on the server
 
-"Server settings" and "Known holes in programs" use the saved SSH login, with sudo if needed.
+"Server settings", "Known holes in programs" and the "WordPress break-in check" use the saved SSH
+login, with sudo if needed (never on shared hosting).
 
 - Lynis runs from a temporary folder in `/var/tmp`, which is removed after the check.
 - For Trivy the app reads the lists of installed packages: of the system, of running containers,
   and lock files of apps such as `package-lock.json`. It never reads `.env` or other secret files.
+- The WordPress check: see [WordPress break-in check](#wordpress-break-in-check).
 
 ### What it does not do
 
 It does not attack, guess passwords or flood. It does not fix anything by itself.
 A good grade is not a promise that nothing is wrong.
+
+### WordPress break-in check
+
+It looks for signs that a WordPress site was broken into, and for ways in. It only reads: no PHP and
+no other code of a site is run, and nothing is changed. The database is read with `SELECT` in a
+read-only transaction.
+
+What it reads, for each WordPress site it finds:
+
+- Names, sizes, dates and SHA-256 of PHP files in the uploads folder.
+- The settings of nginx (would it run such a file?) and the web logs of the last 7 days.
+- The version of WordPress, and the name and version of every plugin and theme, paid ones too.
+- SHA-256 or MD5 of the files of WordPress and of free plugins, compared with the official lists.
+- From `wp-config.php`: the database login, the table prefix and the settings that move folders.
+  A login you saved in Holdfast for the site goes first. The password is put into a file that only
+  this login can read, in a temporary folder that is removed after the check.
+- From the database: the number, login name and date of each administrator, and the published
+  Elementor forms that have an upload field.
+
+What it never keeps or shows: passwords, keys, mail addresses (of a login name that is one, only
+two letters), form entries, contents of files and lines of logs.
+
+The first check of a site lists its administrators. Later checks report a new one, and an account
+that became one, again and again until you press "I know this account" on the finding. When a check
+points to a break-in, the result and the report say what to do now. When it finds nothing, that is
+not a proof: read "Not checked".
+
+What leaves Holdfast:
+
+- To wordpress.org, for the official lists: the folder names and versions of plugins, and the
+  version and language of WordPress. No name of your site.
+- From wordfence.com the list of known holes is downloaded whole, with your key, at most once a day.
+  It is compared here.
+
+The key is free: make an account at wordfence.com, create an API key under "Integrations", and paste
+it under Settings, "WordPress holes list". Without a key only a few well-known holes are looked for.
+Known holes from this list: Wordfence Intelligence; each finding from it names the source and its
+copyright.
+
+On shared hosting there is no root, so only your own site folders, their databases and the logs
+beside them are read. The settings of the web server often cannot be read there.
+
+It cannot see:
+
+- Harmful code or content inside the database, and roles that you or a plugin made with the rights
+  of an administrator.
+- Changes to paid plugins and to themes, which have no official list.
+- Cron jobs, of the server or of WordPress.
+- Upload fields of other form plugins.
 
 ### fail2ban
 

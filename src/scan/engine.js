@@ -4,6 +4,7 @@ import { createConnection, isIP } from 'node:net';
 import { transaction } from '../db.js';
 import { connect } from '../ssh.js';
 import { ADAPTERS } from './adapters.js';
+import { ipFinding } from './ip-cert.js';
 import { changeSince } from './report.js';
 import { ScopeError, parseTarget, resolveTarget } from './scope.js';
 import { domainOf } from '../sites.js';
@@ -25,6 +26,7 @@ const LIMITS = {
 export const RATES = { gentle: 5, normal: 15 };
 export const GROUP_LABELS = {
   web: 'Website checks',
+  wordpress: 'WordPress break-in check',
   ssh: 'SSH server',
   tls: 'HTTPS and certificates',
   ports: 'Open ports',
@@ -38,9 +40,10 @@ const SEVERITIES = ['critical', 'high', 'medium', 'low', 'info'];
 export const BUSY = 'A check of this target is already running.';
 export const NEEDS_PERMISSION = 'Tick the box to confirm that you own this site or have permission to test it.';
 export const SHARED_SERVER = 'Other customers use this server too. Pick one of your sites.';
-const SHARED_TOOLS = 'On shared hosting only the website and HTTPS checks run. Tick one of them.';
-// What looks at one website. The rest looks at the machine, which other customers use too.
-const SHARED_GROUPS = ['web', 'tls', 'zap'];
+const SHARED_TOOLS = 'On shared hosting only the website and HTTPS checks and the WordPress check run. Tick one of them.';
+// What looks at one website. The rest looks at the machine, which other customers use too. The
+// WordPress check reads only the own site folders there.
+const SHARED_GROUPS = ['web', 'tls', 'zap', 'wordpress'];
 const NOT_FOUND = 'That site was not found on this server.';
 export const isShared = (server) => Boolean(server?.info && JSON.parse(server.info).shared);
 export const SKIPPED_BUSY = 'The scheduled check was skipped: a check of this target was still running.';
@@ -447,12 +450,16 @@ export function createScans(context) {
     job.found += 1;
   }
 
-  /** A connection to the server of a target, at the address of this check, with its pinned host key. */
+  /**
+   * A connection to the server of a target, with its pinned host key: at the address of this check,
+   * or for a site, whose name may point at a CDN, at the address of the server.
+   */
   async function openSsh(target) {
     const server = serverRow(target.serverId);
     if (!server) throw new ScopeError(NO_SERVER);
+    const host = target.site ? await resolveTarget(server.host, { allowPrivate: true, lookup }) : target.ip;
     const conn = await connect(
-      { ...server, host: target.ip },
+      { ...server, host },
       {
         crypto,
         onHostKey: (key) =>
@@ -473,7 +480,7 @@ export function createScans(context) {
     const onFinding = (given) => {
       if (!open || closed || count >= limits.findings) return;
       try {
-        const finding = clean(given, adapter.id);
+        const finding = clean(ipFinding(given, target.host), adapter.id);
         if (!finding) return;
         store(job, adapter.id, finding);
         count += 1;
@@ -485,6 +492,7 @@ export function createScans(context) {
     let state = 'done';
     let summary = null;
     let failure = null;
+    let missed = [];
     try {
       // A tool that ignores its signal is left behind after a short wait.
       const abandoned = new Promise((_, reject) => {
@@ -498,14 +506,16 @@ export function createScans(context) {
           if (error.code === 'refused' || error.code === 'timeout') job.sshFailed = true;
           throw error;
         });
-      const given = { target, rate, signal, onFinding, scanner: context.scanner, openSsh: connectSsh };
+      const given = { target, rate, signal, onFinding, scanner: context.scanner, openSsh: connectSsh, wp: context.wp };
       const run = (async () => adapter.run(given))();
       const result = await Promise.race([run, abandoned]);
       signal.throwIfAborted();
       // A tool that cannot run here says why. It did not fail.
       if (result?.skipped) state = 'skipped';
       summary = text(result?.skipped || result?.summary, 300) || null;
+      missed = result?.missed ?? [];
     } catch (error) {
+      missed = error?.missed ?? [];
       if (job.cancelled) {
         state = 'cancelled';
       } else {
@@ -521,10 +531,12 @@ export function createScans(context) {
       clearTimeout(grace);
     }
     if (closed) return;
-    db.prepare('UPDATE scan_tools SET state = ?, summary = ?, error = ?, finished_at = ? WHERE id = ?').run(
+    if (count >= limits.findings) missed = [...missed, `${adapter.label}: findings after the first ${limits.findings} were not kept.`];
+    db.prepare('UPDATE scan_tools SET state = ?, summary = ?, error = ?, missed = ?, finished_at = ? WHERE id = ?').run(
       state,
       summary,
       failure,
+      missed.length ? JSON.stringify(missed.slice(0, 30).map((line) => text(line, 1000))) : null,
       Date.now(),
       row.id,
     );

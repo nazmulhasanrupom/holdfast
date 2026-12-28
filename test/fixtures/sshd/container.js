@@ -55,7 +55,7 @@ export async function startSshd(options = [], add = null) {
       throw new Error('The test sshd did not start');
     };
     await ready();
-    return { port, inside, ready, remove };
+    return { name, port, inside, ready, remove };
   } catch (error) {
     remove();
     throw error;

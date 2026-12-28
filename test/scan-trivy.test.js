@@ -93,6 +93,19 @@ test('the parser takes broken and hostile input', () => {
   assert.doesNotMatch(app.findings[0].fix, /rm -rf/);
 });
 
+test('what was left out is read from the notes of the script', () => {
+  const mark = 'holdfast-test';
+  const output = ['note big /var/www/a b/yarn.lock', 'note apps 7', 'note containers 64', 'note find', 'done']
+    .map((line) => `\n${mark} ${line}`)
+    .join('');
+  const read = packages.readParts(Buffer.from(`${output}\n`), mark);
+  assert.deepEqual([...read.notes].filter((note) => note !== 'system'), ['big', 'apps', 'containers', 'find']);
+  assert.deepEqual([...read.left.big], ['/var/www/a b/yarn.lock']);
+  assert.deepEqual([read.left.apps, read.left.containers], [7, 64]);
+  // The search for lock files has a time limit and leaves out the folders of data.
+  assert.match(packages.collectScript({ mark, seconds: 60 }), /T="timeout 60"[\s\S]*-name 'uploads'[\s\S]*-prune/);
+});
+
 test('versions and update commands', () => {
   assert.ok(compareVersions('1.10.0', '1.9.0') > 0);
   assert.ok(compareVersions('v0.1.0', '0.17.0') < 0);
@@ -401,6 +414,11 @@ esac
     const small = await collect('root', { limits: { ...packages.LIMITS, bytes: 250 } });
     assert.ok(small.notes.has('cut'));
     assert.ok(small.files.reduce((sum, f) => sum + f.data.length, 0) <= 250);
+    const few = await collect('root', { limits: { ...packages.LIMITS, apps: 1, containers: 1 } });
+    assert.ok(few.notes.has('apps') && few.notes.has('containers'), String([...few.notes]));
+    assert.ok(few.left.apps >= 1 && few.left.containers >= 2);
+    const tiny = await collect('root', { limits: { ...packages.LIMITS, appBytes: 1 } });
+    assert.ok(tiny.notes.has('big') && [...tiny.left.big].some((file) => file.startsWith('/var/www/shop/')), String([...tiny.left.big]));
     const stopped = new AbortController();
     stopped.abort();
     await assert.rejects(collect('root', { signal: stopped.signal }), { name: 'AbortError' });

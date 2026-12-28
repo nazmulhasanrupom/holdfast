@@ -317,6 +317,28 @@ export const migrations = [
      socket TEXT,
      PRIMARY KEY (server_id, database_id)
    );`,
+  // What a tool did not look at: a JSON list of sentences, shown under "Not checked".
+  'ALTER TABLE scan_tools ADD COLUMN missed TEXT;',
+  // The administrators of each WordPress site as of its last complete check. known is 0 until the
+  // admin says that the account is theirs; since is 'new' or 'promoted'. No mail address is kept.
+  `CREATE TABLE wp_admin_lists (
+     server_id INTEGER NOT NULL REFERENCES servers(id) ON DELETE CASCADE,
+     folder TEXT NOT NULL,
+     checked_at INTEGER NOT NULL,
+     PRIMARY KEY (server_id, folder)
+   );
+   CREATE TABLE wp_admins (
+     server_id INTEGER NOT NULL REFERENCES servers(id) ON DELETE CASCADE,
+     folder TEXT NOT NULL,
+     user_id INTEGER NOT NULL,
+     login_hash TEXT NOT NULL,
+     name TEXT NOT NULL,
+     registered TEXT NOT NULL,
+     first_seen INTEGER NOT NULL,
+     since TEXT,
+     known INTEGER NOT NULL,
+     PRIMARY KEY (server_id, folder, user_id)
+   );`,
 ];
 
 export function openDb(dataDir) {

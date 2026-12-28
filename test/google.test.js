@@ -99,7 +99,7 @@ describe('Google Drive', () => {
     const opened = await request(link, { cookie: session });
     assert.equal(opened.status, 200);
     assert.equal(opened.headers.get('referrer-policy'), 'same-origin');
-    assert.equal(opened.headers.get('cache-control'), 'no-store');
+    assert.equal(opened.headers.get('cache-control'), 'no-store, no-transform');
     page = await opened.text();
     assert.match(page, /Backups of "web"/);
     assert.doesNotMatch(page, /sidebar|203\.0\.113\.7/);

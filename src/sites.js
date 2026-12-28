@@ -157,7 +157,9 @@ export const removeSiteDatabase = (db, serverId, databaseId) =>
 // The reader of wp-config.php. The file is read as text and never run. It writes the login as an
 // option file named by OUT_FILE and prints the database name. It fails when a value is not a plain string.
 // As in PHP, the first define of a name counts.
-const WP_AWK = String.raw`function add(t, v, p) { k++; T[k] = t; V[k] = v; P[k] = p; R[k] = NR; A[k] = start; B[k] = i }
+// The tokens of a PHP file, for awk: the strings, words and signs, without the comments. The text is
+// only read, never run. An END block says what is printed.
+export const PHP_TOKENS_AWK = String.raw`function add(t, v, p) { k++; T[k] = t; V[k] = v; P[k] = p; R[k] = NR; A[k] = start; B[k] = i }
 function is(j, c) { return T[j] == "p" && V[j] == c }
 function q(v,    i, c, o) {
   for (i = 1; i <= length(v); i++) { c = substr(v, i, 1); if (c == "\\" || c == "\"") o = o "\\"; o = o c }
@@ -195,7 +197,8 @@ function q(v,    i, c, o) {
   if (state == "line") state = ""
   else if (state != "" && state != "block") { str = str "\n"; odd = 1 }
 }
-END {
+`;
+const WP_AWK = `${PHP_TOKENS_AWK}${String.raw`END {
   for (i = 1; i <= k; i++) {
     if (T[i] != "w" || tolower(V[i]) != "define" || is(i - 1, "->") || is(i - 1, "::") || tolower(V[i - 1]) == "function") continue
     if (!is(i + 1, "(") || T[i + 2] != "s" || !is(i + 3, ",")) continue
@@ -247,7 +250,7 @@ END {
   spans = ENVIRON["SPAN_FILE"]
   if (spans != "") for (j = 1; j <= k; j++) if (j in at) print R[j], A[j], B[j], at[j] > spans
   print name
-}`;
+}`}`;
 
 /**
  * Shell that dumps one site database, for the scripts of backup and check. It needs HEAD and

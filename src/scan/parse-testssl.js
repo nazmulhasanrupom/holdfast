@@ -1,5 +1,6 @@
 // Turns the JSON testssl.sh wrote into findings, one for each real problem. The text holds what the
 // target sent, so it is not trusted, and nothing is ever thrown.
+import { forIp } from './ip-cert.js';
 
 const MAX_TEXT = 5 * 1024 * 1024;
 const MAX_ENTRIES = 5000;
@@ -152,7 +153,7 @@ const RULES = [
  * where is what is shown as the place. Returns { findings, broken, noHttps, entries }. broken: the
  * text is not complete. noHttps: no version of SSL or TLS was accepted.
  */
-export function parseTestssl(json, { where = '' } = {}) {
+export function parseTestssl(json, { where = '', ip = false } = {}) {
   const { entries, broken } = read(json);
   const noHttps = !entries.some((e) => PROTOCOLS.includes(e.id) && offered(e));
   const findings = [];
@@ -183,6 +184,10 @@ export function parseTestssl(json, { where = '' } = {}) {
       };
       add(rule, 'high', 'Neither TLS 1.2 nor TLS 1.3 is offered', modern);
     }
+  }
+  if (ip) {
+    const names = entries.filter((e) => e.id === 'cert_subjectAltName' || e.id === 'cert_commonName').flatMap((e) => e.finding.split(/\s+/));
+    for (const [i, f] of findings.entries()) if (f.dedupe_key === 'certificate:name') findings[i] = forIp(f, names);
   }
   const end = entries.find((e) => e.id === 'scanTime');
   return { findings, broken: broken || !end || /interrupted/i.test(end.finding), noHttps, entries: entries.length };

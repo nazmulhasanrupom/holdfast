@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { after, before, describe, test } from 'node:test';
-import { buildReport, compare, fixFirst, fixList, htmlReport, reportName, shortFix, toolReport, trend } from '../src/scan/report.js';
+import { NO_SIGNS, breakIn, buildReport, compare, fixFirst, fixList, htmlReport, notChecked, reportName, shortFix, toolReport, trend } from '../src/scan/report.js';
 import { startApp } from './fixtures/app.js';
 
 const EVIL = `"'><script>alert(1)</script></style></textarea><img src=x onerror=alert(2)>`;
@@ -110,9 +110,9 @@ describe('report functions', () => {
     assert.equal(trend([scanRow({ finished_at: null, counts: null })])[0].at, null);
     const rows = [{ tool: 'http', state: 'skipped', started_at: 1000, finished_at: 3000, summary: 'No site.', error: null }];
     assert.deepEqual(toolReport(rows, { offered: OFFERED, picked: ['web'], label }), [
-      { label: 'Web checks', state: 'skipped', seconds: 2, note: 'No site.' },
-      { label: 'nuclei', state: 'unused', seconds: null, note: 'Not for this kind of target.' },
-      { label: 'testssl.sh', state: 'unpicked', seconds: null, note: '' },
+      { label: 'Web checks', state: 'skipped', seconds: 2, note: 'No site.', missed: [] },
+      { label: 'nuclei', state: 'unused', seconds: null, note: 'Not for this kind of target.', missed: [] },
+      { label: 'testssl.sh', state: 'unpicked', seconds: null, note: '', missed: [] },
     ]);
   });
 
@@ -127,7 +127,7 @@ describe('report functions', () => {
       label,
       previous: { scan: scanRow({ id: 1 }), findings: [finding({ title: `old ${EVIL}` })], tools: [{ tool: 'http', state: 'done' }], groups: ['tls'] },
     });
-    assert.deepEqual(Object.keys(report), ['report', 'private', 'target', 'check', 'fixFirst', 'changes', 'tools', 'findings']);
+    assert.deepEqual(Object.keys(report), ['report', 'private', 'target', 'check', 'fixFirst', 'whatToDo', 'changes', 'notChecked', 'tools', 'findings']);
     assert.deepEqual(Object.keys(report.findings[0]), ['severity', 'title', 'where', 'fix', 'category', 'tool', 'why', 'cve', 'evidence']);
     assert.match(report.check.warning, /ignoreip/);
     assert.equal(report.changes.fixed.length, 1);
@@ -137,6 +137,40 @@ describe('report functions', () => {
     assert.equal(html.match(/<\/style>/g).length, 1);
     assert.match(html, /This report is private/);
     assert.match(html, /http-equiv="Content-Security-Policy"/);
+  });
+
+  test('not checked: what each tool left out, the skipped ones and why', () => {
+    const tool = (label, state, note = '', missed = []) => ({ label, state, note, missed });
+    assert.deepEqual(
+      notChecked([
+        tool('Web checks', 'done'),
+        tool('Trivy', 'done', '', ['Trivy: Containers after the 60th: 2 of 62.']),
+        tool('nuclei', 'skipped', 'No website answered on this host.'),
+        tool('ZAP', 'failed', 'ZAP did not finish.'),
+        tool('Lynis', 'unpicked'),
+      ]),
+      [
+        'Trivy: Containers after the 60th: 2 of 62.',
+        'nuclei: No website answered on this host.',
+        'ZAP: ZAP did not finish.',
+        'Not picked for this check: Lynis.',
+      ],
+    );
+  });
+
+  test('what to do now for a break-in; no signs is only said when the WordPress check ran', () => {
+    const ran = { tool: 'wordpress', state: 'done', missed: JSON.stringify(['WordPress: the logs.']) };
+    const found = finding({ category: 'compromise' });
+    assert.equal(breakIn([found], []).steps.length, 7);
+    assert.match(breakIn([found], [ran]).steps.join(' '), /backup[\s\S]*does not prove/);
+    assert.deepEqual(breakIn([finding({})], [ran]), { note: NO_SIGNS, missed: ['WordPress: the logs.'] });
+    assert.equal(breakIn([], []), null);
+    for (const state of ['skipped', 'failed', 'cancelled']) assert.equal(breakIn([], [{ ...ran, state }]), null);
+    const report = (findings, rows) =>
+      htmlReport(buildReport({ target: { name: 'x' }, scan: scanRow({}), findings, rows, offered: OFFERED, label }));
+    assert.match(report([found], []), /<h2>What to do now<\/h2>\n<ol><li>Make a backup now/);
+    assert.match(report([], [ran]), /<h2>Break-in check<\/h2>\n<p>No signs[^<]*not a proof\.<\/p>\n<p>Not checked:<\/p>\n<ul><li>WordPress: the logs\./);
+    assert.doesNotMatch(report([], []), /No signs|What to do now/);
   });
 
   test('the file name is safe', () => {
@@ -159,8 +193,8 @@ describe('report pages', () => {
       const base = { category: 'exposure', severity: 'critical', where_at: EVIL, evidence: EVIL, fix: 'Block it.' };
       if (run === 1) onFinding({ ...base, title: 'The .env file is public', dedupe_key: 'exposure:env' });
       else onFinding({ ...base, title: EVIL, dedupe_key: 'other' });
-      onFinding({ category: 'x', severity: 'info', title: 'A note' });
-      return { summary: 'ok' };
+      onFinding({ category: 'x', severity: 'info', title: 'A note', fix: 'npm install next@15.5.29' });
+      return { summary: 'ok', missed: ['Fake: lock file too big: /srv/big/package-lock.json.'] };
     },
   };
   before(async () => {
@@ -196,10 +230,18 @@ describe('report pages', () => {
     const html = await web.get(`${second}/report.html`);
     assert.equal(html.status, 200);
     assert.match(html.headers.get('content-disposition'), /^attachment; filename="?holdfast-https-site-test-[\d-]+\.html"?$/);
-    assert.equal(html.headers.get('cache-control'), 'no-store');
+    assert.equal(html.headers.get('cache-control'), 'no-store, no-transform');
     assert.equal(html.headers.get('x-content-type-options'), 'nosniff');
     assert.match(html.headers.get('content-security-policy'), /^default-src 'none'; style-src 'sha256-[^']+';.*sandbox$/);
-    assert.ok(!(await html.text()).includes('<script'));
+    const file = await html.text();
+    assert.ok(!file.includes('<script'));
+    // Nothing that a proxy could take for a mail address.
+    assert.match(file, /<!--email_off-->[\s\S]*npm install next&#64;15\.5\.29[\s\S]*<!--\/email_off-->/);
+    assert.ok(!file.includes('next@15'));
+    assert.match(file, /<h2>Not checked<\/h2>\n<ul><li>Fake: lock file too big/);
+    assert.match(page, /<h2>Not checked<\/h2>[\s\S]*Fake: lock file too big/);
+    assert.match(page, /Not checked:\n- Fake: lock file too big/);
+    assert.match(page, /Done, not everything/);
 
     const json = await web.get(`${second}/report.json`);
     assert.match(json.headers.get('content-disposition'), /\.json"?$/);
@@ -207,6 +249,7 @@ describe('report pages', () => {
     const report = await json.json();
     assert.equal(report.findings[0].evidence, EVIL);
     assert.equal(report.changes.fixed[0].title, 'The .env file is public');
+    assert.deepEqual(report.notChecked, ['Fake: lock file too big: /srv/big/package-lock.json.']);
 
     for (const url of [`${second}/report.html`, `${second}/report.json`]) {
       const response = await fetch(web.base + url, { redirect: 'manual' });

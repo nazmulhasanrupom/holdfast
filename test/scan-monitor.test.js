@@ -183,6 +183,28 @@ test('a partial check compares only the tools that ran to their end', async (t) 
   assert.match(m.messages()[1].body, /New critical or high findings: 1\n[\s\S]*only the tools that did/);
 });
 
+test('a sign of a break-in is mailed as numbers only, without a name or a path', async (t) => {
+  const m = await setup(t);
+  const target = await m.typed();
+  await m.repeat(target);
+  await m.due(target);
+  assert.equal(m.messages().length, 0);
+  const account = {
+    category: 'compromise',
+    severity: 'high',
+    title: 'New administrator: smtest-eve (made 2026-12-28)',
+    where_at: '/var/www/smtest-shop/public_html',
+    evidence: 'Name: smtest-eve',
+    dedupe_key: 'wp:admin:new:0:8:0',
+  };
+  const file = { ...account, severity: 'critical', title: 'PHP file in uploads', dedupe_key: 'wp:php:/var/www/smtest-shop:x.php' };
+  m.found.a = [account, file];
+  await m.due(target);
+  const [message] = m.messages();
+  assert.match(message.body, /New critical or high findings: 2\n[\s\S]*1 critical, 1 high/);
+  assert.doesNotMatch(`${message.subject}\n${message.body}`, /smtest|administrator|uploads|public_html|\.php/);
+});
+
 test('changeSince', () => {
   const check = (tools, ...findings) => ({
     tools: Object.entries(tools).map(([tool, state]) => ({ tool, state })),

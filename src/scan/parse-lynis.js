@@ -6,6 +6,19 @@ const MAX_LINES = 50_000;
 const MAX_TESTS = 300;
 const SEVERITIES = ['critical', 'high', 'medium', 'low', 'info'];
 
+const REDIS_CONFIG = 'the Redis config file (often /etc/redis/redis.conf)';
+// A whole, plain path of a .conf file: it is shown in a command, so nothing else is taken.
+const CONF_PATH = /(?:^|[\s:;=,|'"(])(\/(?:[A-Za-z0-9._-]{1,80}\/){1,8}[A-Za-z0-9._-]{1,80}\.conf)(?=$|[\s:;,|'")])/;
+
+/** The Redis config file that the given texts name, or null. */
+export function redisConfig(texts) {
+  for (const text of texts) {
+    const path = CONF_PATH.exec(String(text))?.[1];
+    if (path && !path.includes('/..')) return path;
+  }
+  return null;
+}
+
 const APT = (name) => `sudo apt-get install ${name}    (on RHEL and similar: dnf)`;
 const AUTO_UPDATES = 'Debian and Ubuntu:\nsudo apt-get install unattended-upgrades\nsudo dpkg-reconfigure -plow unattended-upgrades\nRHEL and similar: sudo dnf install dnf-automatic, then enable dnf-automatic.timer.';
 const FIREWALL = 'Allow SSH first, or you lock yourself out:\nsudo ufw allow OpenSSH\nsudo ufw allow 80,443/tcp\nsudo ufw enable\nA firewall of your provider in front of the server is also fine; Lynis cannot see that one.';
@@ -29,8 +42,8 @@ const TESTS = {
   'BOOT-5264': ['info', 'Services could be boxed in more', 'A hacked service can reach more than it needs.', 'systemd-analyze security <service> shows what can be tightened.'],
   'DBS-1820': ['high', 'MongoDB does not ask for a login', 'Anyone who reaches it can read and change the data.', 'In /etc/mongod.conf set security.authorization: enabled, after making an admin user. Then restart MongoDB.'],
   'DBS-1828': ['medium', 'PostgreSQL settings can be read by everyone', 'They can hold passwords and show how to get in.', 'sudo chmod 600 <file> for each file named in the evidence.'],
-  'DBS-1882': ['medium', 'Redis settings can be read by everyone', 'They can hold the Redis password.', 'sudo chmod 640 /etc/redis/redis.conf'],
-  'DBS-1884': ['medium', 'Redis does not ask for a password', 'Any program on the server, or a tricked website, can read and change the data.', 'Set requirepass <long password> in redis.conf, keep bind 127.0.0.1, then restart Redis.'],
+  'DBS-1882': ['medium', 'Redis settings can be read by everyone', 'They can hold the Redis password.', (file) => (file ? `sudo chmod 640 ${file}` : `Take the rights of other users away from ${REDIS_CONFIG}: sudo chmod 640 <that file>`)],
+  'DBS-1884': ['medium', 'Redis does not ask for a password', 'Any program on the server, or a tricked website, can read and change the data.', (file) => `Set requirepass <long password> in ${file ?? REDIS_CONFIG}, keep bind 127.0.0.1, then restart Redis.`],
   'DEB-0810': ['info', 'apt-listbugs is not installed', 'It warns about serious bugs before an upgrade.', APT('apt-listbugs')],
   'DEB-0880': ['low', 'Nothing blocks repeated wrong logins', 'Passwords can be guessed without limit.', 'sudo apt-get install fail2ban    (on RHEL: dnf install fail2ban)\nThen enable its sshd jail.'],
   'FILE-6310': ['info', 'Everything is on one disk partition', 'A full /tmp, /var or /home can stop the whole server.', 'For a new server: give /tmp, /var and /home their own partition. Not worth changing on a running one.'],
@@ -189,7 +202,7 @@ export function parseLynis(report, { where = '' } = {}) {
       where_at: where,
       evidence: [`Lynis test ${id}`, ...test.texts, ...changes].join('\n').slice(0, 4000),
       why,
-      fix: fix ?? fixOf(id, found),
+      fix: typeof fix === 'function' ? fix(redisConfig([...test.texts, ...test.details])) : (fix ?? fixOf(id, found)),
       cve: null,
       dedupe_key: `lynis:${id}`,
     });

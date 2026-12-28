@@ -69,6 +69,47 @@
 </section>
 
 <section class="card">
+  <h2>WordPress holes list (Wordfence)</h2>
+  <p>With a free key the WordPress check compares all plugins, themes and WordPress itself with the known holes of Wordfence. Without it only a few well-known holes are looked for.</p>
+  <% if (errors.wpKey) { %><p class="notice notice-error" role="alert"><%= errors.wpKey %></p><% } %>
+  <p><span class="status <%= feed.hasKey ? 'status-ok' : '' %>"><%= feed.hasKey ? 'Key saved' : 'No key' %></span></p>
+  <% if (feed.hasKey) { %>
+    <% if (feed.running) { %>
+    <p>The list is being downloaded. Load this page again in a few minutes.</p>
+    <% } %>
+    <% if (feed.at) { %>
+    <p>List from <%= new Date(feed.at).toISOString().slice(0, 16).replace('T', ' ') %> UTC, <%= feed.count %> entries. It is updated at most once a day, when a check needs it.</p>
+    <% } else if (!feed.running) { %>
+    <p>No list yet. The next WordPress check downloads it.</p>
+    <% } %>
+    <% if (feed.error) { %><p class="notice notice-error"><%= feed.error %></p><% } %>
+  <% } %>
+  <form method="post" action="/settings">
+    <input type="hidden" name="action" value="wp_key">
+    <div class="field">
+      <label for="wp_key">API key</label>
+      <input id="wp_key" name="wp_key" type="password" autocomplete="off" maxlength="300"<% if (!feed.hasKey) { %> required<% } %>>
+      <% if (feed.hasKey) { %><p class="hint">Leave empty to test the saved key.</p><% } %>
+    </div>
+    <button class="button button-primary" type="submit">Test and save</button>
+  </form>
+  <% if (feed.hasKey) { %>
+  <form class="gap-top" method="post" action="/settings" data-confirm="Remove the Wordfence key?">
+    <input type="hidden" name="action" value="wp_key_remove">
+    <button class="button button-danger" type="submit">Remove</button>
+  </form>
+  <% } %>
+  <details class="howto">
+    <summary>How to get the key</summary>
+    <ol>
+      <li>Make a free account at wordfence.com.</li>
+      <li>Open "Integrations" in your account and create an API key for Wordfence Intelligence.</li>
+      <li>Paste the key here and press "Test and save".</li>
+    </ol>
+  </details>
+</section>
+
+<section class="card">
   <h2>Password</h2>
   <% if (errors.password) { %><p class="notice notice-error" role="alert"><%= errors.password %></p><% } %>
   <form method="post" action="/settings">

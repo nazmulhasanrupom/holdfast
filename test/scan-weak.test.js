@@ -69,11 +69,14 @@ describe('the argv of the tools', () => {
   test('nikto', () => {
     assert.deepEqual(argv('nikto'), [
       '-config', '/opt/nikto/nikto.conf', '-host', 'https://site.test', '-ssl', '-useproxy', 'http://127.0.0.1:4000',
-      '-Tuning', '23bde', '-Cgidirs', 'none', '-Pause', '0.200', '-maxtime', '300s', '-timeout', '10',
+      '-Tuning', '23bde', '-Cgidirs', 'none', '-maxtime', '600s', '-timeout', '10',
       '-nocheck', '-nointeractive', '-ask', 'no', '-Format', 'json', '-output', '/tmp/job-1/output',
     ]);
     assert.deepEqual(argv('nikto', { scheme: 'http', port: 80, rate: 15 }).slice(3, 5), ['http://site.test', '-nossl']);
-    assert.ok(argv('nikto', { rate: 15 }).includes('0.067'));
+    // The rate is kept by the patched library, not by -Pause: it also holds inside an https tunnel.
+    const nikto = TOOLS.find((t) => t.id === 'nikto');
+    assert.deepEqual(nikto.env({ rate: 5 }), { HOLDFAST_GAP: '0.200' });
+    assert.deepEqual(nikto.env({ rate: 15 }), { HOLDFAST_GAP: '0.067' });
     for (const flag of ['-mutate', '-evasion', '-e', '-followredirects', '-id', '-Userdbs', '-update', '-Plugins', '-C']) {
       assert.ok(!argv('nikto').includes(flag), flag);
     }

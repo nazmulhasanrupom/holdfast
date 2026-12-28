@@ -30,6 +30,8 @@ function siteUrl({ host, port, scheme }) {
   return `${to}://${host.includes(':') ? `[${host}]` : host}${usual ? '' : `:${port}`}`;
 }
 
+export const NIKTO_SECONDS = 600;
+
 export const TEMPLATES = '/opt/nuclei-templates';
 
 export const TOOLS = [
@@ -141,8 +143,8 @@ export const TOOLS = [
         '-useproxy', job.proxy,
         '-Tuning', '23bde',
         '-Cgidirs', 'none',
-        '-Pause', (1 / job.rate).toFixed(3),
-        '-maxtime', '300s',
+        // No -Pause: the patched library keeps the rate (patchLw2), also inside an https tunnel.
+        '-maxtime', `${NIKTO_SECONDS}s`,
         '-timeout', '10',
         '-nocheck', '-nointeractive',
         '-ask', 'no',
@@ -150,7 +152,9 @@ export const TOOLS = [
         '-output', job.outputFile,
       ];
     },
-    limitMs: 7 * 60_000,
+    env: (job) => ({ HOLDFAST_GAP: (1 / job.rate).toFixed(3) }),
+    // About 1200 requests: 4 minutes at the gentle rate, 8 when each answer takes 0.4 s.
+    limitMs: 12 * 60_000,
     okCodes: [0, 1],
     usesProxy: true,
     output: 'file',

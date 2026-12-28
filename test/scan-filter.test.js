@@ -196,7 +196,9 @@ describe('Nikto', () => {
   test('settings without update checks, the method guard, and only quiet plugins', () => {
     const config = niktoConfig('UPDATES=yes\nCIRT=cirt.net\n@@DEFAULT=@@ALL;-@@EXTRAS\nFAILURES=20\n');
     assert.equal(config, 'FAILURES=20\n\nUPDATES=no\nVERSION_API=\nCIRT=\nRFIURL=\nCHECKMETHODS=GET\n@@DEFAULT=@@ALL;tests(report:500)\n');
-    const library = "sub http_req2line {\n    my ( $S, $hin, $UO ) = ( '', @_ );\n    $UO ||= 0;\n";
+    const library = "sub http_req2line {\n    my ( $S, $hin, $UO ) = ( '', @_ );\n    $UO ||= 0;\nsub _http_do_request_ex {\n    # all data is wrangled...actually send it now\n    if ( !$stream->{'write'}->() ) {\n";
+    // Each request waits for its turn just before it is written.
+    assert.match(patchLw2(library), /sub holdfast_pace \{[\s\S]*sub _http_do_request_ex \{\n.*send it now\n {4}holdfast_pace\(\);\n {4}if/);
     assert.match(patchLw2(library), /\{'method'\} = 'OPTIONS'\n.*GET\|HEAD\|OPTIONS/);
     assert.throws(() => patchLw2('something else'), /not the one/);
     for (const plugin of ['auth', 'apacheusers', 'cgi', 'options', 'put_del_test', 'shellshock', 'sitefiles', 'optionsbleed', 'ms10_070']) {

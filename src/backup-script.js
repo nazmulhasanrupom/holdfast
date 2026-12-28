@@ -129,6 +129,26 @@ mysql_sources() {
 }
 `;
 
+// A temporary folder T that only this login can read, removed however the script ends.
+export const TEMP_SH = String.raw`T=$(mktemp -d /var/tmp/server-manager.XXXXXXXX) || T=''
+TH=/var/tmp
+# A login without root may not write there: then a folder in its home, outside every web root.
+if [ -z "$T" ] && [ "$(id -u)" != 0 ] && [ -n "$HOME" ]; then
+  h=$(cd -P "$HOME" 2>/dev/null && pwd -P)
+  case $h/ in
+    /|//|*/public_html/*|*/htdocs/*) ;;
+    *) T=$(mktemp -d "$h/.server-manager.XXXXXXXX") && TH=$h ;;
+  esac
+fi
+[ -n "$T" ] || exit 91
+cleanup() { case $T in /var/tmp/server-manager.?*|"$TH"/.server-manager.?*) rm -rf -- "$T" ;; esac; }
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 141' PIPE
+trap 'exit 143' TERM
+`;
+
 const HEAD = String.raw`PATH="$PATH:/usr/local/sbin:/usr/local/bin:/usr/sbin:/sbin"; export PATH
 cd / || exit 90
 umask 077
@@ -153,24 +173,7 @@ no_volume() {
   all=$(docker volume ls -q 2>/dev/null) || return 1
   ! printf '%s\n' "$all" | grep -Fxq -- "$1"
 }
-T=$(mktemp -d /var/tmp/server-manager.XXXXXXXX) || T=''
-TH=/var/tmp
-# A login without root may not write there: then a folder in its home, outside every web root.
-if [ -z "$T" ] && [ "$(id -u)" != 0 ] && [ -n "$HOME" ]; then
-  h=$(cd -P "$HOME" 2>/dev/null && pwd -P)
-  case $h/ in
-    /|//|*/public_html/*|*/htdocs/*) ;;
-    *) T=$(mktemp -d "$h/.server-manager.XXXXXXXX") && TH=$h ;;
-  esac
-fi
-[ -n "$T" ] || exit 91
-cleanup() { case $T in /var/tmp/server-manager.?*|"$TH"/.server-manager.?*) rm -rf -- "$T" ;; esac; }
-trap cleanup EXIT
-trap 'exit 129' HUP
-trap 'exit 130' INT
-trap 'exit 141' PIPE
-trap 'exit 143' TERM
-mkdir "$T/databases" "$T/server-manager" || exit 91
+${TEMP_SH}mkdir "$T/databases" "$T/server-manager" || exit 91
 for f in facts items containers users; do : >"$T/server-manager/$f"; done
 : >"$T/want"
 : >"$T/items"

@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
+import { setDefaultAutoSelectFamilyAttemptTimeout } from 'node:net';
 import path from 'node:path';
 import express from 'express';
 import { createBackups } from './backup.js';
@@ -16,6 +17,7 @@ import { createRestores } from './restore.js';
 import { createRetention } from './retention.js';
 import { createScannerClient } from './scan/client.js';
 import { createScans } from './scan/engine.js';
+import { createWp } from './scan/wp-software.js';
 import { authRoutes } from './routes/auth.js';
 import { backupsRoutes } from './routes/backups.js';
 import { googleRoutes } from './routes/google.js';
@@ -37,6 +39,10 @@ const CSP = [
   "form-action 'self' https://accounts.google.com",
 ].join('; ');
 
+// Node gives each address of a host 250 ms to answer. A far host, such as wordpress.org or Google,
+// can need longer and would then look as if it could not be reached.
+setDefaultAutoSelectFamilyAttemptTimeout(3000);
+
 // A new version of a file gets a new address, so a browser does not keep the old one after an update.
 const versioned = (file) =>
   `/${file}?v=${createHash('sha256').update(readFileSync(path.join(root, 'public', file))).digest('hex').slice(0, 10)}`;
@@ -44,7 +50,8 @@ const ASSETS = { css: versioned('app.css'), js: versioned('app.js') };
 
 // scanOptions is for tests: { adapters, limits, lookup } of the security check.
 // scannerUrl and scannerTokenFile are for tests too: the defaults fit docker-compose.yml.
-export function createApp({ dataDir, googleEndpoints, googleOptions, scanOptions, scannerUrl, scannerTokenFile } = {}) {
+// wpEndpoints ({ feed, core, plugins, gapMs }) is for tests: Wordfence and wordpress.org.
+export function createApp({ dataDir, googleEndpoints, googleOptions, scanOptions, scannerUrl, scannerTokenFile, wpEndpoints } = {}) {
   const db = openDb(dataDir);
   const context = { db, dataDir, googleEndpoints, scanOptions, crypto: loadCrypto(dataDir) };
   context.google = createGoogle(context, googleOptions);
@@ -58,6 +65,7 @@ export function createApp({ dataDir, googleEndpoints, googleOptions, scanOptions
   context.imports = createImports(context);
   context.preflight = createPreflight(context);
   context.scanner = createScannerClient({ url: scannerUrl, tokenFile: scannerTokenFile });
+  context.wp = createWp(context, wpEndpoints);
   context.scans = createScans(context);
   context.scheduler = createScheduler(context);
 
@@ -83,7 +91,8 @@ export function createApp({ dataDir, googleEndpoints, googleOptions, scanOptions
     app.use(`/fonts/${font}`, express.static(path.join(root, 'node_modules/@fontsource-variable', font)));
   }
   app.use((req, res, next) => {
-    res.set('Cache-Control', 'no-store');
+    // no-transform: a proxy such as Cloudflare would turn "next@15.5.29" into a hidden mail address.
+    res.set('Cache-Control', 'no-store, no-transform');
     next();
   });
   // The list of found backups can be long: every row sends its chosen server.
@@ -136,6 +145,7 @@ export function createApp({ dataDir, googleEndpoints, googleOptions, scanOptions
     context.imports.close();
     context.backups.close();
     const stopped = context.scans.close();
+    context.wp.feed.close();
     context.mail.close();
     db.close();
     return stopped;

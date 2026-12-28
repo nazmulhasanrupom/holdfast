@@ -90,6 +90,14 @@ describe('https sites', { skip: noOpenssl }, () => {
     assert.deepEqual(keys, ['certificate:name', 'certificate:soon', 'certificate:trust']);
   });
 
+  test('for an IP address, another name in the certificate is only information', async () => {
+    const site = await serve(good, certificate('other.test', 60));
+    const { list } = await check({ ...site.target, host: '127.0.0.1' });
+    const name = list.find((f) => f.dedupe_key === 'certificate:name');
+    assert.equal(name.severity, 'info');
+    assert.match(name.fix, /^Check the domain instead: other\.test\./);
+  });
+
   test('mixed content is found', async () => {
     const tls = certificate('site.test', 91);
     const page = '<script src="http://cdn.test/a.js?token=1"></script><img src=\'http://cdn.test/a.png\'>';

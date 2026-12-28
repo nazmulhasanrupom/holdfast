@@ -8,7 +8,8 @@ export const SCORING = {
   categoryCap: 40,
   // Categories with less than that. "hardening" is the many small suggestions about a server.
   // "software" is known holes in programs: more, so that several critical ones with a fix end at F.
-  categoryCaps: { hardening: 15, software: 60 },
+  // "compromise" is signs of a break-in: one is a D at best, several end at F.
+  categoryCaps: { hardening: 15, software: 60, compromise: 60 },
   // The lowest number of each grade, best first.
   grades: [['A', 90], ['B', 80], ['C', 65], ['D', 50], ['F', 0]],
   // The best grade that is possible while a finding of this severity is open.

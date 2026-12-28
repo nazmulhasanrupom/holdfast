@@ -53,7 +53,7 @@ test('before setup every page redirects to /setup, and setup works once', async 
   const page = await get('/setup');
   assert.equal(page.status, 200);
   assert.match(page.headers.get('content-security-policy'), /default-src 'self'/);
-  assert.equal(page.headers.get('cache-control'), 'no-store');
+  assert.equal(page.headers.get('cache-control'), 'no-store, no-transform');
   assert.equal(page.headers.get('x-powered-by'), null);
 
   assert.equal((await post('/setup', account({ password: 'short', confirm: 'short' }))).status, 400);

@@ -467,9 +467,36 @@ const GUARD = [
   '',
 ].join('\n');
 
+// The one place where a request is sent, with http and with https. Nikto's own pause is added to the
+// answer time of the site, so a far site takes many times as long as needed. Here the next request
+// waits only until its turn: never more than one in HOLDFAST_GAP seconds, whatever the site does.
+// How many were sent is written to stderr, so that a run that was cut off can say how far it got.
+const SEND = '    # all data is wrangled...actually send it now\n';
+const PACE = '    holdfast_pace();\n';
+const PACER = [
+  '# Holdfast: one request at a time, at the rate of the check.',
+  'my ( $holdfast_next, $holdfast_sent ) = ( 0, 0 );',
+  '',
+  'sub holdfast_pace {',
+  '    require Time::HiRes;',
+  '    my $gap  = $ENV{HOLDFAST_GAP} || 0.2;',
+  '    my $wait = $holdfast_next - Time::HiRes::time();',
+  '    Time::HiRes::sleep($wait) if $wait > 0;',
+  '    $holdfast_next = Time::HiRes::time() + $gap;',
+  '    print STDERR "holdfast-sent $holdfast_sent\\n" if ++$holdfast_sent % 10 == 0;',
+  '}',
+  '',
+  '',
+].join('\n');
+const SENDER = 'sub _http_do_request_ex {\n';
+
 export function patchLw2(text) {
-  if (text.split(REQUEST_LINE).length !== 2) throw new Error('LW2.pm is not the one the patch was written for.');
-  return text.replace(REQUEST_LINE, () => REQUEST_LINE + GUARD);
+  const once = (part) => text.split(part).length === 2;
+  if (![REQUEST_LINE, SENDER, SEND].every(once)) throw new Error('LW2.pm is not the one the patch was written for.');
+  return text
+    .replace(REQUEST_LINE, () => REQUEST_LINE + GUARD)
+    .replace(SENDER, () => PACER + SENDER)
+    .replace(SEND, () => SEND + PACE);
 }
 
 function prepareNikto(dir) {

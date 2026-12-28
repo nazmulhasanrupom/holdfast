@@ -5,10 +5,12 @@ import {
   REPORT_CSP,
   SEVERITIES,
   SSH_LOST,
+  breakIn,
   buildReport,
   compare,
   fixFirst,
-  fixList,
+  copyText,
+  notChecked,
   htmlReport,
   reportName,
   shortFix,
@@ -16,6 +18,7 @@ import {
   trend,
 } from '../scan/report.js';
 import { ScopeError } from '../scan/scope.js';
+import { findAccount, markKnown } from '../scan/wp-database.js';
 import { FREQUENCIES, WEEKDAYS, checkSchedule } from '../scheduler.js';
 import { list } from './backups.js';
 import { findServer } from './servers.js';
@@ -247,12 +250,17 @@ export function scansRoutes(context) {
 
   function showPage(res, status, scan, { form = null, error = null } = {}) {
     const target = targetOf(scan);
-    const findings = findingsOf(scan.id);
+    const findings = findingsOf(scan.id).map((f) => {
+      const account = findAccount(db, target.server_id, f.dedupe_key);
+      return { ...f, account: account && (account.known ? 'known' : 'new') };
+    });
     const rows = toolRows(scan.id);
     const scope = JSON.parse(scan.scope);
     const scored = scan.score_grade !== null;
     const finished = scan.state === 'done' || scan.state === 'partial';
     const previous = finished ? previousOf(scan) : null;
+    const ran = toolReport(rows, { offered: scans.groups(), picked: scope.groups, label: scans.toolLabel });
+    const gaps = active(scan) ? [] : notChecked(ran);
     res.status(status).render('scans/show', {
       title: target.name,
       schedule: form ?? (target.schedule ? JSON.parse(target.schedule) : NEW_SCHEDULE),
@@ -267,11 +275,13 @@ export function scansRoutes(context) {
       state: STATES[scan.state],
       active: active(scan),
       poll: pollState(scan),
-      tools: toolReport(rows, { offered: scans.groups(), picked: scope.groups, label: scans.toolLabel }).map((t) => ({
+      tools: ran.map((t) => ({
         ...t,
-        status: TOOL_STATES[t.state],
+        status: t.state === 'done' && t.missed.length ? { style: 'is-busy', label: 'Done, not everything' } : TOOL_STATES[t.state],
         time: t.seconds === null ? '' : elapsed(t.seconds * 1000),
       })),
+      notChecked: gaps,
+      advice: active(scan) ? null : breakIn(findings, rows),
       severities: SEVERITIES,
       groups: SEVERITIES.map(([severity, label]) => ({
         severity,
@@ -280,7 +290,7 @@ export function scansRoutes(context) {
       })).filter((group) => group.findings.length),
       counts: scored ? JSON.parse(scan.counts) : null,
       first: scored ? fixFirst(findings) : null,
-      copy: scored ? fixList(findings) : '',
+      copy: scored ? copyText(findings, gaps) : '',
       shortFix,
       sshLost: scope.sshLost ? SSH_LOST : null,
       changes: previous && compare({ findings, tools: rows, groups: scope.groups }, previous, scans.toolLabel),
@@ -340,12 +350,26 @@ export function scansRoutes(context) {
         previous: previousOf(scan),
       });
       res.attachment(reportName(target.name, scan.finished_at, format));
-      res.set({ 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' });
+      res.set({ 'Cache-Control': 'no-store, no-transform', 'X-Content-Type-Options': 'nosniff' });
       if (format === 'json') return res.type('json').send(JSON.stringify(report, null, 2));
       res.set('Content-Security-Policy', REPORT_CSP);
       res.type('html').send(htmlReport(report));
     }),
   );
+
+  // "I know this account": later checks do not report this administrator again.
+  router.post('/checks/findings/:id/known', (req, res, next) => {
+    const finding = byId(
+      `SELECT findings.*, scan_targets.server_id FROM findings JOIN scans ON scans.id = findings.scan_id
+       JOIN scan_targets ON scan_targets.id = scans.target_id WHERE findings.id = ?`,
+      req.params.id,
+    );
+    const account = finding && findAccount(db, finding.server_id, finding.dedupe_key);
+    if (!account) return next();
+    markKnown(db, account);
+    res.flash('success', `${account.name} is marked as known.`);
+    res.redirect(303, `/checks/scans/${finding.scan_id}`);
+  });
 
   router.post(
     '/checks/scans/:id/cancel',

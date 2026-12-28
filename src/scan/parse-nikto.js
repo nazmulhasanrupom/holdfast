@@ -7,7 +7,7 @@ import { ownKey } from './parse-nuclei.js';
 const MAX_TEXT = 5 * 1024 * 1024;
 const MAX_ITEMS = 500;
 // Its own limit (-maxtime in scanner/tools.js): a run this long was cut off.
-const MAX_SECONDS = 300;
+const MAX_SECONDS = 600;
 
 // Well-known noise, and what our own checks already report: headers, cookies, the server's version,
 // robots.txt, the certificate.

@@ -6,7 +6,7 @@ import https from 'node:https';
 import { isIP } from 'node:net';
 import { NO_SCANNER } from './client.js';
 import { LYNIS_SECONDS, checkPackage, runLynis } from './host-lynis.js';
-import { COLLECT_SECONDS, collectPackages } from './host-packages.js';
+import { COLLECT_SECONDS, LIMITS, collectPackages } from './host-packages.js';
 import { runHttpChecks } from './http-checks.js';
 import { parseLynis } from './parse-lynis.js';
 import { parseNikto } from './parse-nikto.js';
@@ -16,28 +16,36 @@ import { parseSshAudit } from './parse-ssh-audit.js';
 import { parseTestssl } from './parse-testssl.js';
 import { parseTrivy } from './parse-trivy.js';
 import { parseZap } from './parse-zap.js';
+import { checkWordPress } from './wp-collect.js';
 
 const MINUTE = 60_000;
 // The time limits of the scanner (scanner/tools.js), and a little on top for the way there and back.
 const NMAP_MS = 12 * MINUTE + 30_000;
 const TESTSSL_MS = 10 * MINUTE + 30_000;
 const NUCLEI_MS = 12 * MINUTE + 30_000;
-const NIKTO_MS = 7 * MINUTE + 30_000;
+const NIKTO_MS = 12 * MINUTE + 30_000;
+// About what a whole run of the cut down Nikto sends.
+const NIKTO_REQUESTS = 1200;
 const ZAP_MS = 9 * MINUTE + 30_000;
+const WORDPRESS_MS = 12 * MINUTE;
 const SSH_AUDIT_MS = 3 * MINUTE + 30_000;
 const TRIVY_DB_MS = 10 * MINUTE + 30_000;
 const TRIVY_SCAN_MS = 6 * MINUTE + 30_000;
 
 const NO_DATABASE =
   'The list of known holes could not be downloaded, and there is no earlier copy. The scanner container needs to reach ghcr.io or mirror.gcr.io, and about 4 GB of free disk space.';
+// What Trivy was not given or could not read, in plain words with numbers and names.
 const NOTES = {
-  cut: 'Some files were too large and were left out.',
-  late: 'Reading took too long, so not everything was checked.',
-  apps: 'Only the first 60 lock files of apps were checked.',
-  containers: 'Only the first 30 containers were checked.',
-  docker: 'Containers were not checked: this login may not use Docker.',
-  system: 'No package list of the system was found.',
-  image: 'Some images have no package list to check.',
+  big: ({ big }, limits) => `Lock or package files too big (over ${limits.appBytes / 1024 / 1024} MB): ${big.join(', ')}.`,
+  cut: (left, limits) => `Some files did not fit: at most ${limits.bytes / 1024 / 1024} MB in ${limits.files} files are read.`,
+  late: () => 'Reading took too long, so the last lock files or containers were not read.',
+  find: () => 'The search for lock files took too long, so some app folders were not found.',
+  many: () => 'There are more than 500 lock files. The rest were not looked at.',
+  apps: ({ apps }, limits) => `${apps} lock file${apps === 1 ? '' : 's'} after the first ${limits.apps}.`,
+  containers: ({ containers }, limits) => `Containers after the ${limits.containers}th: ${containers - limits.containers} of ${containers}.`,
+  docker: () => 'The containers: this login may not use Docker.',
+  system: () => 'The programs of the system: no package list was found.',
+  image: ({ images }) => `Programs of containers without a package list: ${images.join(', ')}.`,
 };
 
 const NO_HTTPS = 'No HTTPS on this host.';
@@ -45,7 +53,8 @@ const NO_SITE = 'No website answered on this host.';
 const SHARED_PORTS = 'This address is shared hosting that other customers use too, so its ports are not scanned.';
 
 /** A message that is safe to show. */
-const failed = (message) => Object.assign(new Error(message), { expose: true });
+// missed: in plain words what was not looked at, shown under "Not checked".
+const failed = (message, missed) => Object.assign(new Error(message), { expose: true, missed });
 
 /**
  * The built-in web checks. A server or a site name has no scheme: HTTPS is tried first. What answered
@@ -124,7 +133,7 @@ export const nmapAdapter = {
     const result = await scanner.runTool({ tool: 'nmap', target, rate, signal, limitMs: NMAP_MS });
     const { findings, ports, broken } = parseNmap(result.output, { host: target.host });
     findings.forEach(onFinding);
-    if (result.timedOut) throw failed('The port scan ran too long and was stopped.');
+    if (result.timedOut) throw failed('The port scan ran too long and was stopped.', ['Port scan: not all ports were tried.']);
     if (broken || result.code !== 0) throw failed('The port scan did not finish.');
     return { summary: `${ports} open port${ports === 1 ? '' : 's'}.` };
   },
@@ -175,11 +184,14 @@ export const lynisAdapter = {
       const { report, late, root } = await run;
       const { findings, complete, hardeningIndex } = parseLynis(report, { where: target.host });
       findings.forEach(onFinding);
-      if (late) throw failed('Stopped early: Lynis ran out of time. What it found by then is kept.');
+      if (late) {
+        throw failed('Stopped early: Lynis ran out of time. What it found by then is kept.', ['Lynis: not all server settings were tested.']);
+      }
       if (!complete) throw failed('Lynis did not finish.');
       const index = hardeningIndex === null ? '' : `Hardening index ${hardeningIndex} of 100. `;
       const access = root ? '' : ' Without root rights, so some tests were left out.';
-      return { summary: `${index}${count(findings)}${access}` };
+      const missed = root ? [] : ['Lynis: the tests that need root rights.'];
+      return { summary: `${index}${count(findings)}${access}`, missed };
     } catch (error) {
       // The messages of SSH are written for the admin.
       if (error.name === 'SshError') throw failed(error.message);
@@ -232,14 +244,17 @@ export const trivyAdapter = {
       signal.removeEventListener('abort', close);
       close();
     }
-    const notes = [...read.notes].map((note) => NOTES[note]).filter(Boolean);
-    if (!read.root) notes.push('Without root rights, so some folders may have been left out.');
-    if (!read.files.length) return { skipped: ['No package list was found on this server.', ...notes].join(' ') };
+    const missed = [...read.notes].filter((note) => NOTES[note]).map((note) => `Trivy: ${NOTES[note](read.left, LIMITS)}`);
+    if (!read.root) missed.push('Trivy: folders that need root rights.');
+    if (!read.files.length) return { skipped: 'No package list was found on this server.', missed };
     const result = await scanner.trivyScan(read.files, { signal, limitMs: TRIVY_SCAN_MS });
     const parsed = parseTrivy(result.output, { sources: read.sources, where: target.host });
     parsed.findings.forEach(onFinding);
-    if (result.timedOut) throw failed('Trivy ran too long and was stopped.');
-    if (parsed.broken || parsed.failed.length) throw failed('Trivy did not finish. What it found is kept.');
+    if (result.timedOut) throw failed('Trivy ran too long and was stopped.', [...missed, 'Trivy: the package lists that were read were not all checked.']);
+    if (parsed.broken || parsed.failed.length) {
+      const names = parsed.failed.map((id) => read.sources[id]?.names?.join(', ') ?? (id === 'apps' ? 'the app folders' : 'the system'));
+      throw failed('Trivy did not finish. What it found is kept.', [...missed, `Trivy: ${names.join('; ') || 'not all package lists'} could not be checked.`]);
+    }
     const sources = Object.values(read.sources);
     const counted = (kind, inContainer) => sources.filter((s) => s.kind === kind && Boolean(s.names) === inContainer).length;
     const images = sources.filter((s) => s.kind === 'container').length;
@@ -247,7 +262,36 @@ export const trivyAdapter = {
     // A download that failed leaves the older copy in use.
     const stale = database.error ? 'It could not be updated.' : '';
     const age = `List of known holes from ${day(parsed.updatedAt)}. ${stale}`.trim();
-    return { summary: [count(parsed.findings), checked, age, ...notes].join(' ') };
+    return { summary: [count(parsed.findings), checked, age].join(' '), missed };
+  },
+};
+
+export const wordpressAdapter = {
+  id: 'wordpress',
+  label: 'WordPress break-in check',
+  group: 'wordpress',
+  lane: 'ssh',
+  // A server, or one of its sites, also on shared hosting.
+  applies: (target) => Boolean(target.serverId),
+  limitMs: WORDPRESS_MS,
+  async run({ target, signal, onFinding, openSsh, wp }) {
+    let conn = null;
+    const close = () => conn?.end();
+    try {
+      let server;
+      ({ conn, server } = await openSsh());
+      signal.throwIfAborted();
+      const checking = checkWordPress(conn, server, { target, signal, onFinding, wp });
+      // After the run has closed its own channel.
+      signal.addEventListener('abort', close, { once: true });
+      return await checking;
+    } catch (error) {
+      if (error.name === 'SshError') throw failed(error.message);
+      throw error;
+    } finally {
+      signal.removeEventListener('abort', close);
+      close();
+    }
   },
 };
 
@@ -264,9 +308,9 @@ export const testsslAdapter = {
     const to = { ...target, scheme: 'https', port };
     const result = await scanner.runTool({ tool: 'testssl', target: to, rate, signal, limitMs: TESTSSL_MS });
     const name = target.host.includes(':') ? `[${target.host}]` : target.host;
-    const { findings, broken, noHttps, entries } = parseTestssl(result.output, { where: `${name}:${port}` });
+    const { findings, broken, noHttps, entries } = parseTestssl(result.output, { where: `${name}:${port}`, ip: Boolean(isIP(target.host)) });
     findings.forEach(onFinding);
-    if (result.timedOut) throw failed('The HTTPS check ran too long and was stopped.');
+    if (result.timedOut) throw failed('The HTTPS check ran too long and was stopped.', ['testssl.sh: not all HTTPS tests ran.']);
     if (!entries) throw failed('testssl.sh gave no result.');
     if (noHttps) return { skipped: NO_HTTPS };
     if (broken) throw failed('The HTTPS check did not finish.');
@@ -287,7 +331,9 @@ export const nucleiAdapter = {
     const result = await scanner.runTool({ tool: 'nuclei', target: site, rate, signal, limitMs: NUCLEI_MS });
     const { findings } = parseNuclei(result.output);
     findings.forEach(onFinding);
-    if (result.timedOut) throw failed('Stopped early: nuclei ran out of time. What it found by then is kept.');
+    if (result.timedOut) {
+      throw failed('Stopped early: nuclei ran out of time. What it found by then is kept.', ['nuclei: not all of its templates ran.']);
+    }
     if (result.code !== 0) throw failed('nuclei did not finish.');
     return { summary: count(findings) };
   },
@@ -309,7 +355,13 @@ export const niktoAdapter = {
     const origin = `${site.scheme}://${name}${usual ? '' : `:${site.port}`}`;
     const { findings, broken, entries, stoppedEarly } = parseNikto(result.output, { origin });
     findings.forEach(onFinding);
-    if (result.timedOut || stoppedEarly) throw failed('Stopped early: Nikto ran out of time. What it found by then is kept.');
+    if (result.timedOut || stoppedEarly) {
+      const sent = [...String(result.stderr).matchAll(/holdfast-sent (\d{1,6})/g)].at(-1)?.[1];
+      const ran = sent ? `about ${sent} of about ${NIKTO_REQUESTS} requests ran` : `not all of its about ${NIKTO_REQUESTS} requests ran`;
+      throw failed('Stopped early: Nikto ran out of time. What it found by then is kept.', [
+        `Nikto: ${ran} before its time was up. The site answers slowly.`,
+      ]);
+    }
     if (broken || !entries) throw failed('Nikto did not finish.');
     return { summary: count(findings) };
   },
@@ -332,7 +384,7 @@ export const zapAdapter = {
     const result = await scanner.runTool({ tool: 'zap', target: site, rate, signal, limitMs: 2 * ZAP_MS });
     const { findings, broken } = parseZap(result.output);
     findings.forEach(onFinding);
-    if (result.timedOut) throw failed('ZAP ran too long and was stopped.');
+    if (result.timedOut) throw failed('ZAP ran too long and was stopped.', ['ZAP: the deep website check did not look at every page.']);
     if (broken || result.code === null || ![0, 2].includes(result.code)) throw failed('ZAP did not finish.');
     return { summary: count(findings) };
   },
@@ -347,6 +399,7 @@ export const ADAPTERS = [
   nucleiAdapter,
   niktoAdapter,
   zapAdapter,
+  wordpressAdapter,
   lynisAdapter,
   trivyAdapter,
 ];

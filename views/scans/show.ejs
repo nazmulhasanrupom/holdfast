@@ -57,6 +57,29 @@
 </section>
 <% } %>
 
+<% if (advice) { %>
+<section class="card wrap">
+  <h2><%= advice.steps ? 'What to do now' : 'Break-in check' %></h2>
+<% if (advice.steps) { %>
+  <ol>
+<% for (const step of advice.steps) { %>
+    <li><%= step %></li>
+<% } %>
+  </ol>
+<% } else { %>
+  <p><%= advice.note %></p>
+<% if (advice.missed.length) { %>
+  <p>Not checked:</p>
+  <ul>
+<% for (const line of advice.missed) { %>
+    <li><%= line %></li>
+<% } %>
+  </ul>
+<% } %>
+<% } %>
+</section>
+<% } %>
+
 <% if (first && (first.next.length || first.other.length)) { %>
 <section class="card wrap">
   <h2>Fix these first</h2>
@@ -64,7 +87,7 @@
   <h3>To reach grade <%= first.grade %>, fix</h3>
   <ul>
 <% for (const finding of first.next) { %>
-    <li><strong><%= finding.title %></strong><% if (finding.fix) { %><br><%= shortFix(finding.fix) %><% } %></li>
+    <li><strong><%= finding.title %></strong><% if (finding.where_at) { %><br><%= finding.where_at %><% } %><% if (finding.fix) { %><br><%= shortFix(finding.fix) %><% } %></li>
 <% } %>
   </ul>
 <% } %>
@@ -72,7 +95,7 @@
   <h3><%= first.next.length ? 'Also serious' : 'Serious problems' %></h3>
   <ul>
 <% for (const finding of first.other) { %>
-    <li><strong><%= finding.title %></strong><% if (finding.fix) { %><br><%= shortFix(finding.fix) %><% } %></li>
+    <li><strong><%= finding.title %></strong><% if (finding.where_at) { %><br><%= finding.where_at %><% } %><% if (finding.fix) { %><br><%= shortFix(finding.fix) %><% } %></li>
 <% } %>
   </ul>
 <% } %>
@@ -128,6 +151,17 @@
     <button class="button button-secondary" type="submit">Save schedule</button>
   </form>
 </section>
+
+<% if (notChecked.length) { %>
+<section class="card wrap">
+  <h2>Not checked</h2>
+  <ul>
+<% for (const line of notChecked) { %>
+    <li><%= line %></li>
+<% } %>
+  </ul>
+</section>
+<% } %>
 
 <% if (copy) { %>
 <section class="card">
@@ -190,6 +224,13 @@
 <% if (finding.evidence) { %>
     <h3>Evidence</h3>
     <pre><%= finding.evidence %></pre>
+<% } %>
+<% if (finding.account === 'new') { %>
+    <form method="post" action="/checks/findings/<%= finding.id %>/known">
+      <button class="button button-secondary" type="submit">I know this account</button>
+    </form>
+<% } else if (finding.account === 'known') { %>
+    <p class="note">Marked as known. The next check does not report it.</p>
 <% } %>
   </details>
 <% } %>

@@ -271,7 +271,7 @@ test('every tool that reaches the target from outside runs in one lane, in a fix
     ADAPTERS.filter((a) => !a.lane).map((a) => a.id),
     ['http', 'ssh-audit', 'testssl', 'nmap', 'nuclei', 'nikto', 'zap'],
   );
-  assert.deepEqual(ADAPTERS.filter((a) => a.lane).map((a) => [a.id, a.lane]), [['lynis', 'ssh'], ['trivy', 'ssh']]);
+  assert.deepEqual(ADAPTERS.filter((a) => a.lane).map((a) => [a.id, a.lane]), [['wordpress', 'ssh'], ['lynis', 'ssh'], ['trivy', 'ssh']]);
 });
 
 test('a tool that crashes makes the check partial, and its error is not repeated', async (t) => {

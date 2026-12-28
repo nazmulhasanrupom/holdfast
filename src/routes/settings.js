@@ -4,7 +4,7 @@ import { getSetting, setSetting, transaction } from '../db.js';
 import { emailAddress } from '../mail.js';
 import { MAX_BACKUP_PASSWORD, MIN_BACKUP_PASSWORD } from '../passwords.js';
 
-export function settingsRoutes({ db, passwords, google, mail }) {
+export function settingsRoutes({ db, passwords, google, mail, wp }) {
   const router = Router();
 
   const page = (res, status, errors = {}, appUrl = getSetting(db, 'app_url'), mailTo = mail.recipient()) =>
@@ -13,6 +13,7 @@ export function settingsRoutes({ db, passwords, google, mail }) {
       errors,
       appUrl,
       locking: passwords.current() !== null,
+      feed: wp.feed.status(),
       messages: {
         to: mailTo,
         on: mail.enabled(),
@@ -62,6 +63,19 @@ export function settingsRoutes({ db, passwords, google, mail }) {
     if (action === 'mail_disconnect') {
       await mail.disconnect();
       res.flash('success', 'Google for messages disconnected.');
+      return res.redirect(303, '/settings');
+    }
+
+    if (action === 'wp_key') {
+      const { error, downloading } = await wp.feed.test(field(req, 'wp_key'));
+      if (error) return page(res, 400, { wpKey: error });
+      res.flash('success', downloading ? 'The key works. The list is being downloaded now.' : 'The key works.');
+      return res.redirect(303, '/settings');
+    }
+
+    if (action === 'wp_key_remove') {
+      wp.feed.remove();
+      res.flash('success', 'Wordfence key removed.');
       return res.redirect(303, '/settings');
     }
 

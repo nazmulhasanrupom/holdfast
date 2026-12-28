@@ -4,6 +4,7 @@ import https from 'node:https';
 import { isIP } from 'node:net';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { checkServerIdentity } from 'node:tls';
+import { forIp } from './ip-cert.js';
 import { envEvidence, maskCookie } from './mask.js';
 import { isBlockedAddress, sameHost } from './scope.js';
 
@@ -235,9 +236,14 @@ export async function runHttpChecks(target, { rate = DEFAULT_RATE, signal, onFin
         `It stops working in ${Math.floor(days)} days.`, renew, 'soon');
     }
     if (checkServerIdentity(host, certificate)) {
-      report('certificate', 'high', 'The certificate is for another name', where, evidence,
-        'Browsers block the site, and visitors cannot tell it apart from an impostor.',
-        `Get a certificate that names ${name}, for example: certbot --nginx -d ${name}`, 'name');
+      if (isIP(host)) {
+        const told = forIp({}, [...String(certificate.subjectaltname ?? '').split(', '), certificate.subject?.CN ?? '']);
+        report('certificate', told.severity, told.title, where, evidence, told.why, told.fix, 'name');
+      } else {
+        report('certificate', 'high', 'The certificate is for another name', where, evidence,
+          'Browsers block the site, and visitors cannot tell it apart from an impostor.',
+          `Get a certificate that names ${name}, for example: certbot --nginx -d ${name}`, 'name');
+      }
     }
     if (error && error !== 'CERT_HAS_EXPIRED' && error !== 'ERR_TLS_CERT_ALTNAME_INVALID') {
       report('certificate', 'medium', 'The certificate is not trusted', where, evidence,

@@ -5,7 +5,10 @@ import { randomBytes } from 'node:crypto';
 import path from 'node:path';
 import { asRoot, detectSudo, stream, sudoPassword } from '../ssh.js';
 
-export const COLLECT_SECONDS = 3 * 60;
+export const COLLECT_SECONDS = 5 * 60;
+// The search for lock files may take this long, so that a big folder cannot use up all the time.
+const FIND_SECONDS = 60;
+const MAX_FOUND = 500;
 
 const MB = 1024 * 1024;
 export const LIMITS = {
@@ -13,9 +16,9 @@ export const LIMITS = {
   bytes: 80 * MB,
   files: 1500,
   // Lock files of apps on the server itself.
-  apps: 60,
-  appBytes: 5 * MB,
-  containers: 30,
+  apps: 200,
+  appBytes: 10 * MB,
+  containers: 60,
 };
 
 const RELEASES = [
@@ -59,23 +62,29 @@ const STATUS_NAME = /^[A-Za-z0-9][A-Za-z0-9+._-]{0,200}$/;
 
 const failed = (message) => Object.assign(new Error(message), { expose: true });
 
+// Folders of data, not of programs: they can hold millions of files.
+const SKIPPED_DIRS = ['node_modules', 'vendor', 'uploads', 'cache', 'sessions', '.*'];
+
 /**
  * The shell of one run. It holds no value from outside. Each file follows a line with the mark, as
  * base64. A symbolic link is never followed: it could point at a secret file.
  */
-export function collectScript({ mark, seconds, limits = LIMITS }) {
+export function collectScript({ mark, seconds, limits = LIMITS, findSeconds = FIND_SECONDS }) {
+  const skipped = SKIPPED_DIRS.map((name) => `-name '${name}'`).join(' -o ');
   const names = LOCK_FILES.map((name) => `-name ${name}`).join(' -o ');
   return `renice -n 19 -p $$ >/dev/null 2>&1
 ionice -c 3 -p $$ >/dev/null 2>&1
 END=$(($(date +%s) + ${Number(seconds)}))
 LEFT=${Number(limits.bytes)}
 late() { [ "$(date +%s)" -ge "$END" ]; }
-part() { printf '\\n${mark} %s\\n' "$*"; }
+# Not "$*": in the loop over the lock files it would join with a new line, and the note would be lost.
+part() { printf '\\n${mark}'; printf ' %s' "$@"; printf '\\n'; }
 # give <kind> <file> <most bytes>
 give() {
   [ -f "$2" ] && [ ! -L "$2" ] && [ -r "$2" ] || return 1
   s=$(($(wc -c <"$2") + 0))
-  if [ "$s" -gt "$3" ] || [ "$s" -gt "$LEFT" ]; then part note cut; return 1; fi
+  if [ "$s" -gt "$LEFT" ]; then part note cut; return 1; fi
+  if [ "$s" -gt "$3" ]; then part note big "$2"; return 1; fi
   LEFT=$((LEFT - s))
   part "$1 $2"
   head -c "$s" "$2" | base64
@@ -86,27 +95,37 @@ R=/var/lib/rpm
 for f in /var/lib/dpkg/status ${DPKG_DIR}/* /lib/apk/db/installed ${RPM_FILES.map((name) => `"$R/${name}"`).join(' ')}; do
   give os "$f" "$LEFT"
 done
-FOUND=$(find ${APP_ROOTS.join(' ')} -maxdepth 6 \\( -name node_modules -o -name vendor -o -name '.*' -o -name '*
-*' \\) -prune -o -type f \\( ${names} \\) -print 2>/dev/null | head -n 500)
+T=
+command -v timeout >/dev/null 2>&1 && T="timeout ${Number(findSeconds)}"
+FOUND=$({ $T find ${APP_ROOTS.join(' ')} -maxdepth 6 \\( ${skipped} -o -name '*
+*' \\) -prune -o -type f \\( ${names} \\) -print 2>/dev/null; [ "$?" -lt 124 ] || echo /dev/null/late; } | head -n ${MAX_FOUND + 1})
 n=0
+c=0
+all=0
 set -f
 IFS='
 '
 for f in $FOUND; do
+  if [ "$f" = /dev/null/late ]; then part note find; continue; fi
+  all=$((all + 1))
   if late; then part note late; break; fi
-  if [ "$n" -ge ${Number(limits.apps)} ]; then part note apps; break; fi
+  if [ "$n" -ge ${Number(limits.apps)} ]; then c=$((c + 1)); continue; fi
   give app "$f" ${Number(limits.appBytes)} && n=$((n + 1))
 done
 unset IFS
+[ "$c" -eq 0 ] || part note apps "$c"
+[ "$all" -le ${MAX_FOUND} ] || part note many
 # docker cp only reads the container. One image is read once.
 if command -v docker >/dev/null 2>&1; then
   if IDS=$(docker ps -q 2>/dev/null); then
     seen=' '
     n=0
     c=0
+    set -- $IDS
+    total=$#
     for id in $IDS; do
       c=$((c + 1))
-      if [ "$c" -gt ${Number(limits.containers)} ]; then part note containers; break; fi
+      if [ "$c" -gt ${Number(limits.containers)} ]; then part note containers "$total"; break; fi
       if late; then part note late; break; fi
       set -- $(docker inspect -f '{{.Image}} {{.Name}} {{.Config.Image}}' "$id" 2>/dev/null)
       [ "$#" -ge 3 ] || continue
@@ -137,6 +156,7 @@ if command -v docker >/dev/null 2>&1; then
       done
       n=$((n + 1))
     done
+    late && part note late
   else
     part note docker
   fi
@@ -172,6 +192,8 @@ export function readParts(output, mark, limits = LIMITS) {
   const systems = new Map([[0, { kind: 'host', files: new Map() }]]);
   const apps = new Map();
   const notes = new Set();
+  // What was left out: paths of files that are too big, how many lock files and containers.
+  const left = { big: new Set(), apps: 0, containers: 0, images: [] };
   let total = 0;
   let count = 0;
   let done = false;
@@ -183,9 +205,13 @@ export function readParts(output, mark, limits = LIMITS) {
     count += 1;
     total += data.length;
   };
+  const tooBig = (file) => {
+    notes.add('big');
+    if (left.big.size < 20) left.big.add(file.replace(/\p{Cc}+/gu, ' ').slice(0, 300));
+  };
   const appFile = (folder, container, name, data) => {
     if (!LOCK_FILES.includes(name)) return;
-    if (data.length > limits.appBytes) return notes.add('cut');
+    if (data.length > limits.appBytes) return tooBig(`${folder}/${name}`);
     const id = `${container ?? ''}\n${folder}`;
     if (!apps.has(id)) apps.set(id, { folder, container, files: new Map() });
     keep(apps.get(id).files, name, data);
@@ -202,7 +228,14 @@ export function readParts(output, mark, limits = LIMITS) {
     at = output.indexOf(marker, eol);
     const [kind] = line.split(' ', 1);
     const rest = line.slice(kind.length + 1);
-    if (kind === 'note') notes.add(rest);
+    if (kind === 'note') {
+      const [, note = '', detail = ''] = /^(\S+) ?(.*)$/.exec(rest) ?? [];
+      if (note === 'big') tooBig(detail);
+      else {
+        notes.add(note);
+        if (note === 'apps' || note === 'containers') left[note] = Number(detail) || 0;
+      }
+    }
     const image = kind === 'image' && /^(\d+) (\S+) (\S+)$/.exec(rest);
     if (image) systems.set(Number(image[1]) + 1, { kind: 'container', names: [image[2]], image: image[3], files: new Map() });
     const also = kind === 'also' && /^(\d+) (\S+)$/.exec(rest);
@@ -241,7 +274,10 @@ export function readParts(output, mark, limits = LIMITS) {
     );
     if (known) add(`os/${n}`, source, taken);
     else if (source.kind === 'host') notes.add('system');
-    else notes.add('image');
+    else {
+      notes.add('image');
+      left.images.push(...source.names);
+    }
   }
   let n = 0;
   for (const { folder, container, files: held } of apps.values()) {
@@ -250,7 +286,7 @@ export function readParts(output, mark, limits = LIMITS) {
     add(`apps/${n}`, { kind: 'app', folder, names: from?.names ?? null, image: from?.image ?? null }, held);
     n += 1;
   }
-  return { files, sources, notes, done };
+  return { files, sources, notes, left, done };
 }
 
 /**

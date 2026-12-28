@@ -1,6 +1,8 @@
 // Turns the XML nmap wrote into findings. Much of that text comes from the target, so it is not
 // trusted: a small strict reader for just what is needed, and nothing is ever thrown.
 
+import { redisConfig } from './parse-lynis.js';
+
 const MAX_TEXT = 5 * 1024 * 1024;
 const MAX_DEPTH = 30;
 const MAX_ELEMENTS = 50_000;
@@ -87,7 +89,11 @@ const EXPOSED = [
   {
     name: 'Redis', service: /^redis/i, ports: [6379, 6380],
     open: (scripts) => /Version:/i.test(scripts['redis-info'] ?? ''),
-    bind: 'In redis.conf set "bind 127.0.0.1 -::1", keep "protected-mode yes" and set "requirepass". Then restart Redis.',
+    bind: (scripts) => {
+      const named = /config[_ ]file:?\s*(\S+)/i.exec(scripts['redis-info'] ?? '')?.[1];
+      const file = redisConfig([named ?? '']) ?? 'the Redis config file (often /etc/redis/redis.conf)';
+      return `In ${file} set "bind 127.0.0.1 -::1", keep "protected-mode yes" and set "requirepass". Then restart Redis.`;
+    },
   },
   {
     name: 'MongoDB', service: /^mongo/i, ports: [27017, 27018, 27019],
@@ -205,7 +211,7 @@ export function parseNmap(xml, { host } = {}) {
         anyone
           ? 'Anyone who reaches this port can read and change the data.'
           : 'Attackers can try passwords and known holes against it.',
-        lines(exposed.bind ?? 'Let it listen on 127.0.0.1 only and restart it.', UFW(port), DOCKER(port)),
+        lines((typeof exposed.bind === 'function' ? exposed.bind(scripts) : exposed.bind) ?? 'Let it listen on 127.0.0.1 only and restart it.', UFW(port), DOCKER(port)),
         `exposed:${port}`);
     } else if (remote) {
       add('exposed', remote.severity, `${remote.name} is reachable from Holdfast`, where, evidence, remote.why,

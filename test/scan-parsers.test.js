@@ -10,6 +10,7 @@ import { parseNmap, readXml } from '../src/scan/parse-nmap.js';
 import { parseNuclei } from '../src/scan/parse-nuclei.js';
 import { parseSshAudit } from '../src/scan/parse-ssh-audit.js';
 import { score } from '../src/scan/score.js';
+import { domainsOf, ipFinding } from '../src/scan/ip-cert.js';
 import { parseTestssl } from '../src/scan/parse-testssl.js';
 
 // Saved from the built scanner image run against test/fixtures/scan/weak, then cut down.
@@ -285,7 +286,7 @@ describe('nikto', () => {
           { id: '2', method: 'GET', url: '/uploads/', msg: 'Directory indexing found.', references: 'CVE-1999-0678' },
           { id: '3', method: 'GET', url: '/admin/?x=1', msg: 'This might be interesting. password=hunter2hunter2' },
         ],
-        300,
+        600,
       ),
       { origin: 'https://s.test' },
     );
@@ -304,6 +305,67 @@ describe('nikto', () => {
     const many = parseNikto(report(Array.from({ length: 2000 }, (_, i) => ({ id: i, url: `/${'p'.repeat(900)}${i}`, msg: 'm'.repeat(9000) }))));
     assert.ok(many.findings.length <= 500);
     assert.ok(many.findings.every((f) => f.title.length <= 200 && f.where_at.length <= 500));
+  });
+});
+
+describe('Redis config file', () => {
+  const lynis = (details) => parseLynis(`suggestion[]=DBS-1884|Set a password|${details}|-|\nwarning[]=DBS-1882|Readable by all|-|-|\ndetails[]=DBS-1882|redis|${details}|\nfinish=true`);
+  const fix = (result, id) => result.findings.find((f) => f.dedupe_key === `lynis:${id}`).fix;
+
+  test('the fix names the file of the evidence, else says where it often is', () => {
+    const named = lynis('/etc/redis/local.conf');
+    assert.match(fix(named, 'DBS-1884'), /in \/etc\/redis\/local\.conf, keep/);
+    assert.equal(fix(named, 'DBS-1882'), 'sudo chmod 640 /etc/redis/local.conf');
+    for (const bad of ['-', '/etc/../x.conf', '/etc/redis/a;rm.conf', '$(id).conf']) {
+      assert.match(fix(lynis(bad), 'DBS-1884'), /in the Redis config file \(often \/etc\/redis\/redis\.conf\)/, bad);
+    }
+    const bind = (info) => parseNmap(scan(port(6379, 'redis', 'Redis', '7', { 'redis-info': info })), { host: 'h' }).findings.find((f) => f.dedupe_key === 'exposed:6379').fix;
+    assert.match(bind('Version: 7 config_file:/srv/redis/local.conf'), /^In \/srv\/redis\/local\.conf set "bind/);
+    assert.match(bind('Version: 7'), /^In the Redis config file \(often \/etc\/redis\/redis\.conf\) set/);
+  });
+});
+
+describe('an IP address as target', () => {
+  const entries = JSON.stringify([
+    { id: 'TLS1_2', severity: 'OK', finding: 'offered' },
+    { id: 'cert_trust', severity: 'HIGH', finding: 'certificate does not match supplied URI' },
+    { id: 'cert_subjectAltName', severity: 'INFO', finding: '*.site.test site.test www.site.test a.test b.test c.test d.test 10.0.0.1' },
+    { id: 'cert_keySize', severity: 'MEDIUM', finding: 'RSA 1024 bits' },
+    { id: 'scanTime', severity: 'INFO', finding: '3' },
+  ]);
+
+  test('another name in the certificate is information, with the domains to check', () => {
+    const of = (ip) => parseTestssl(entries, { ip }).findings;
+    const name = of(true).find((f) => f.dedupe_key === 'certificate:name');
+    assert.equal(name.severity, 'info');
+    assert.match(name.fix, /^Check the domain instead: site\.test, www\.site\.test, a\.test, b\.test, c\.test\./);
+    assert.equal(of(true).find((f) => f.dedupe_key === 'certificate:key').severity, 'medium');
+    assert.equal(of(false).find((f) => f.dedupe_key === 'certificate:name').severity, 'high');
+    assert.deepEqual(domainsOf(['DNS:*.x.test', 'DNS:x.test', 'IP Address:1.2.3.4', '<b>.test']), ['x.test']);
+  });
+
+  test('the same for what another tool reports', () => {
+    const given = { severity: 'high', title: 'Mismatched SSL Certificate', dedupe_key: 'nuclei:mismatched-ssl::/', category: 'web' };
+    assert.deepEqual(
+      [ipFinding(given, '10.0.0.5').severity, ipFinding(given, '10.0.0.5').dedupe_key, ipFinding(given, 'site.test').severity],
+      ['info', 'certificate:name', 'high'],
+    );
+    const expired = { severity: 'high', title: 'The certificate has expired', dedupe_key: 'certificate:expired' };
+    assert.equal(ipFinding(expired, '10.0.0.5'), expired);
+  });
+});
+
+describe('a Nikto run that was cut off', () => {
+  test('says how many requests ran', async () => {
+    const scanner = {
+      available: async () => true,
+      runTool: async () => ({ output: '', timedOut: true, stderr: 'holdfast-sent 800\nholdfast-sent 810\n' }),
+    };
+    const target = { host: 'site.test', scheme: 'http', port: 80 };
+    await assert.rejects(niktoAdapter.run({ target, scanner, onFinding: () => {} }), (error) => {
+      assert.deepEqual(error.missed, ['Nikto: about 810 of about 1200 requests ran before its time was up. The site answers slowly.']);
+      return true;
+    });
   });
 });
 
