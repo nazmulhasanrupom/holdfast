@@ -6,7 +6,9 @@
 <% if (server.info_state === 'error') { %>
 <p class="notice notice-error" role="alert"><%= server.info_error %></p>
 <% } %>
-<% if (info && info.access === 'none') { %>
+<% if (info?.shared) { %>
+<p class="notice">This is shared hosting. Holdfast works with your own files and databases there.</p>
+<% } else if (info && info.access === 'none') { %>
 <p class="notice">This user cannot act as root, so some information and backups may be incomplete.</p>
 <% } %>
 
@@ -65,7 +67,7 @@
   ['Containers', ['Name', 'Image', 'State', 'Ports'], info.containers.map((c) => [c.name, c.image, c.state, c.ports])],
   ['Docker volumes', ['Name', 'Folder'], info.volumes.map((v) => [v.name, v.path])],
   ['Websites', ['Name', 'Web server'], info.sites.map((s) => [s.name, s.server === 'nginx' ? 'nginx' : 'Apache'])],
-  ['Databases', ['Type', 'Runs on'], info.candidates.databases.map((d) => [d.kind === 'mysql' ? 'MySQL or MariaDB' : 'PostgreSQL', d.where === 'host' ? 'The server' : `Container ${d.container}`])],
+  ['Databases', ['Type', 'Runs on'], info.candidates.databases.map((d) => [d.kind === 'mysql' ? 'MySQL or MariaDB' : 'PostgreSQL', d.where === 'host' ? 'The server' : `${d.where === 'site' ? 'Site' : 'Container'} ${d.container}`])],
 ]; %>
 <% for (const [heading, columns, rows] of tables) { if (!rows.length) continue; %>
 <section class="card">

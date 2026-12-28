@@ -5,8 +5,8 @@ import path from 'node:path';
 import { describe, test } from 'node:test';
 import { loadCrypto } from '../src/crypto.js';
 import { openDb } from '../src/db.js';
-import { ADAPTERS } from '../src/scan/adapters.js';
-import { BUSY, NEEDS_PERMISSION, createScans } from '../src/scan/engine.js';
+import { ADAPTERS, nmapAdapter } from '../src/scan/adapters.js';
+import { BUSY, NEEDS_PERMISSION, SHARED_SERVER, createScans } from '../src/scan/engine.js';
 import { ScopeError } from '../src/scan/scope.js';
 
 const ADDRESSES = {
@@ -116,6 +116,57 @@ describe('who may be checked', () => {
     const { id } = await scans.startScan(own);
     assert.equal(JSON.parse(row(id).scope).ip, '10.0.0.5');
     assert.ok(await scans.saveTarget({ serverId, site: 'other.test', options, attested: true, user: 'admin' }));
+  });
+});
+
+describe('shared hosting', () => {
+  const ALL = ['web', 'ports', 'ssh', 'tls', 'host', 'cve', 'zap'];
+  const tool = (id, group) => ({ ...adapter(id, async () => ({ summary: 'ok' })), group });
+  const adapters = ALL.map((group) => tool(group, group));
+  const share = (db, id, folders) =>
+    db.prepare('UPDATE servers SET info = ? WHERE id = ?').run(
+      // The web server's own settings may name the site of another customer: it does not count.
+      JSON.stringify({ shared: true, sites: [{ name: 'other.test' }], siteFolders: folders.map((root) => ({ root })) }),
+      id,
+    );
+  const FOLDERS = ['/home/c/www/own.test/public_html', '/home/c/public_html', '/home/c/www/shop/public_html'];
+
+  test('the server is no target, its sites are, with the website tools only', async (t) => {
+    const { db, scans, addServer, row, tools } = setup(t, { adapters });
+    const serverId = addServer('box.test');
+    const before = await scans.saveTarget({ serverId, options: { groups: ALL } });
+    share(db, serverId, FOLDERS);
+    const server = db.prepare('SELECT * FROM servers WHERE id = ?').get(serverId);
+    assert.deepEqual(scans.sitesOf(server), ['own.test']);
+    await assert.rejects(scans.saveTarget({ serverId, options: { groups: ALL } }), new ScopeError(SHARED_SERVER));
+    // A target saved before the server was known to be shared.
+    assert.deepEqual(await scans.startScan(before), { error: SHARED_SERVER });
+    await assert.rejects(scans.saveTarget({ serverId, site: 'other.test', options: { groups: ALL }, attested: true }), /not found/);
+
+    const target = await scans.saveTarget({ serverId, site: 'own.test', options: { groups: ALL } });
+    const { id } = await scans.startScan(target);
+    await scans.wait(id);
+    assert.deepEqual(tools(id).map((x) => x.tool), ['web', 'tls', 'zap']);
+    assert.deepEqual(JSON.parse(row(id).scope).groups, ['web', 'tls', 'zap']);
+    const ports = await scans.saveTarget({ serverId, site: 'own.test', options: { groups: ['ports', 'ssh'] } });
+    assert.match((await scans.startScan(ports)).error, /only the website and HTTPS checks/);
+    // The folder is gone, so the saved target of the site is refused too.
+    share(db, serverId, []);
+    assert.match((await scans.startScan(target)).error, /not found on this server/);
+  });
+
+  test('a typed address on the same machine gets no port scan', async (t) => {
+    const { db, scans, addServer, typed, tools } = setup(t, { adapters: [quick, { ...nmapAdapter, group: 'web' }] });
+    share(db, addServer('site.test'), []);
+    const { id } = await scans.startScan(await typed());
+    await scans.wait(id);
+    const [, nmap] = tools(id);
+    assert.deepEqual([nmap.tool, nmap.state], ['nmap', 'skipped']);
+    assert.match(nmap.summary ?? nmap.error, /ports are not scanned/);
+    // Another address is not touched by it.
+    const { id: other } = await scans.startScan(await typed('https://other.test'));
+    await scans.wait(other);
+    assert.doesNotMatch(tools(other)[1].summary ?? tools(other)[1].error, /shared hosting/);
   });
 });
 

@@ -1,9 +1,10 @@
 // Database logins saved for a server. A password is stored encrypted, and reaches a server only
 // over stdin: never in a script, a command line, a log or a message.
 import { MYSQL_NEEDS, POSTGRES_NEEDS, newBackupMarker, testScript } from './backup-script.js';
+import { SITE_PREFIX, siteSpec } from './sites.js';
 import { asRoot, run, sudoPassword } from './ssh.js';
 
-const DATABASE_ID = /^(mysql|postgres):(host|docker:[A-Za-z0-9][A-Za-z0-9_.-]*)$/;
+const DATABASE_ID = /^((mysql|postgres):(host|docker:[A-Za-z0-9][A-Za-z0-9_.-]*)|mysql:site:[a-z0-9][a-z0-9-]*)$/;
 const MAX_USERNAME = 128;
 const MAX_PASSWORD = 512;
 const TEST_MS = 5 * 60_000;
@@ -25,10 +26,16 @@ const optionValue = (text) => `"${text.replace(/[\\"]/g, '\\$&')}"`;
 const pgpassValue = (text) => text.replace(/[\\:]/g, '\\$&');
 
 /** The files of one login, as [name, lines]. */
-function loginFiles({ databaseId, username, password }) {
+function loginFiles({ databaseId, username, password, host, port, socket }) {
   const name = databaseId.replaceAll(':', '-');
   if (databaseId.startsWith('mysql:')) {
-    return [[name, ['[client]', `user=${optionValue(username)}`, `password=${optionValue(password)}`]]];
+    // Only a typed site database has a host, port or socket of its own.
+    const at = [
+      ...(host ? [`host=${optionValue(host)}`] : []),
+      ...(port ? [`port=${Number(port)}`] : []),
+      ...(socket ? [`socket=${optionValue(socket)}`] : []),
+    ];
+    return [[name, ['[client]', `user=${optionValue(username)}`, `password=${optionValue(password)}`, ...at]]];
   }
   if (databaseId !== 'postgres:host') return [[name, [username, password]]];
   return [
@@ -39,11 +46,11 @@ function loginFiles({ databaseId, username, password }) {
 
 /**
  * What a script that was built with logins reads on stdin. logins: [{databaseId, username,
- * password}], as forDatabases returns them. Empty without logins.
+ * password}], as forDatabases returns them. more: further [name, lines] files. Empty without both.
  */
-export function loginData(marker, logins) {
-  if (!logins.length) return '';
-  const lines = logins.flatMap(loginFiles).flatMap(([name, content]) => [`${marker} file ${name}`, ...content]);
+export function loginData(marker, logins, more = []) {
+  if (!logins.length && !more.length) return '';
+  const lines = [...logins.flatMap(loginFiles), ...more].flatMap(([name, content]) => [`${marker} file ${name}`, ...content]);
   return [...lines, `${marker} end`, ''].join('\n');
 }
 
@@ -51,16 +58,17 @@ export function loginData(marker, logins) {
  * Tries the logins of one database on the server, in the order a backup uses them, with a dump
  * of the structure only. login is the saved one, or null. Returns {ok, needsLogin, source,
  * message}; source is 'saved', 'server', 'container' or the password file that worked. limited is
- * set when the MySQL user that worked may not see all databases.
+ * set when the MySQL user that worked may not see all databases. site is the spec of a site
+ * database (see sites.js).
  */
-export async function testDatabase(conn, access, databaseId, login = null) {
+export async function testDatabase(conn, access, databaseId, login = null, site = null) {
   const no = (message) => ({ ok: false, needsLogin: false, source: null, message });
   const checked = login && cleanLogin(login);
   if (checked?.error) return no(checked.error);
   const marker = newBackupMarker();
-  const script = DATABASE_ID.test(databaseId) && testScript(databaseId, marker, { login: Boolean(login) });
+  const script = DATABASE_ID.test(databaseId) && testScript(databaseId, marker, { login: Boolean(login), site });
   if (!script) return no('This database is not known.');
-  const data = login ? loginData(marker, [{ databaseId, ...checked.login }]) : '';
+  const data = login ? loginData(marker, [{ databaseId, ...hostOf(site), ...checked.login }]) : '';
   const { stderr } = await run(conn, asRoot(access, script, sudoPassword(conn), data), { timeoutMs: TEST_MS });
   const said = stderr
     .split('\n')
@@ -76,8 +84,11 @@ export async function testDatabase(conn, access, databaseId, login = null) {
   const message = problem
     ? problem.slice(8).replace(/^Database dump failed \([^)]*\): /, '')
     : 'The database could not be tested.';
-  return { ...no(message), needsLogin: message === MYSQL_NEEDS || message === POSTGRES_NEEDS };
+  const siteNeeds = databaseId.startsWith(SITE_PREFIX) && /Add the database by hand\.$|^The database refused /.test(message);
+  return { ...no(message), needsLogin: siteNeeds || message === MYSQL_NEEDS || message === POSTGRES_NEEDS };
 }
+
+const hostOf = (site) => ({ host: site?.host, port: site?.port, socket: site?.socket });
 
 export function createDbLogins(context) {
   const { db, crypto } = context;
@@ -120,7 +131,9 @@ export function createDbLogins(context) {
     forDatabases(serverId, databaseIds) {
       return databaseIds.flatMap((databaseId) => {
         const login = get(serverId, databaseId);
-        return login ? [{ databaseId, ...login }] : [];
+        if (!login) return [];
+        const at = databaseId.startsWith(SITE_PREFIX) ? hostOf(siteSpec(db, serverId, databaseId)) : {};
+        return [{ databaseId, ...login, ...at }];
       });
     },
   };

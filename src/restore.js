@@ -9,13 +9,16 @@ import {
   applyScript,
   isSystemFolder,
   liveScript,
+  moveCheckScript,
   parseLive,
   receiveScript,
   removeScript,
   verifyScript,
 } from './restore-script.js';
-import { loginData } from './db-logins.js';
+import { cleanLogin, loginData } from './db-logins.js';
+import { movableSites, placeSites, valueFiles } from './restore-sites.js';
 import { SshError, asRoot, connect, detectSudo, run, stream, sudoPassword } from './ssh.js';
+import { SITE_PREFIX, cleanSiteDatabase, validFolder } from './sites.js';
 
 const MAX_RUN_MS = 24 * 60 * 60 * 1000;
 // Room that must stay free on the server after the archive arrived.
@@ -113,6 +116,25 @@ export function cleanTarget(text) {
   return isSystemFolder(path) ? { error: 'Choose a folder that is not a system folder.' } : { path };
 }
 
+/** Checks what the form of a move sent, apart from the database login. Returns {move} or {error}. */
+export function cleanMove(sources, { source, folder, login = null } = {}) {
+  const site = sources.find((s) => s.name === source);
+  if (!site) return { error: 'Choose the site to move.' };
+  const target = validFolder(String(folder ?? '').trim());
+  if (!target) return { error: 'The target folder must be a full path, such as /home/customer/www/example.com/public_html.' };
+  if (isSystemFolder(target)) return { error: 'Choose a folder that is not a system folder.' };
+  let typed = null;
+  if (login) {
+    const place = cleanSiteDatabase({ database: login.database, host: login.host });
+    if (place.error) return { error: place.error };
+    const checked = cleanLogin(login);
+    if (checked.error) return { error: checked.error };
+    const { database, host, port, socket } = place.entry;
+    typed = { database, host, port, socket, ...checked.login, dbHost: String(login.host ?? '').trim() || 'localhost' };
+  }
+  return { move: { ...site, folder: target, from: site.folder, login: typed } };
+}
+
 export function createRestores(context) {
   const { db, crypto, google, backups } = context;
   const jobs = new Map(); // serverId -> job
@@ -165,31 +187,42 @@ export function createRestores(context) {
    * Never throws: returns { id } or { error }. from is the server that the backup belongs to;
    * only "smart" may put it on another one.
    */
-  function startRestore(serverId, backupId, { items = {}, mode, targetFolder, from = serverId, safety = false } = {}) {
+  function startRestore(serverId, backupId, { items = {}, mode, targetFolder, from = serverId, safety = false, move: asked } = {}) {
     if (closed) return { error: 'The app is stopping.' };
     const server = db.prepare('SELECT * FROM servers WHERE id = ?').get(serverId);
     if (!server) return { error: 'This server no longer exists.' };
     const backup = db
       .prepare("SELECT * FROM backups WHERE id = ? AND server_id = ? AND state IN ('done', 'partial')")
-      .get(backupId, mode === 'smart' ? from : server.id);
+      .get(backupId, mode === 'smart' || mode === 'move' ? from : server.id);
     if (!backup) return { error: 'This backup cannot be restored.' };
     if (context.retention.deleting(backup.id)) return { error: 'This backup is being deleted.' };
     if (jobs.has(server.id)) return { error: RESTORING };
     if (backups.running(server.id)) return { error: BACKUP_RUNNING };
-    if (!['inplace', 'folder', 'smart'].includes(mode)) return { error: 'Choose where to restore to.' };
+    if (!['inplace', 'folder', 'smart', 'move'].includes(mode)) return { error: 'Choose where to restore to.' };
 
     const offered = restorableItems(db, backup);
+    let move = null;
+    if (mode === 'move') {
+      const sources = movableSites(backup.manifest ? JSON.parse(backup.manifest) : null, offered);
+      const cleaned = cleanMove(sources, asked);
+      if (cleaned.error) return { error: cleaned.error };
+      move = cleaned.move;
+    }
     const chosen = {};
     if (mode === 'smart') items = { folders: offered.folders.map((f) => f.name), volumes: offered.volumes.map((v) => v.name), databases: offered.databases };
-    for (const [kind, key] of [['folders', 'name'], ['volumes', 'name'], ['databases', null]]) {
+    for (const [kind, key] of move ? [] : [['folders', 'name'], ['volumes', 'name'], ['databases', null]]) {
       const wanted = new Set(items[kind] ?? []);
       chosen[kind] = offered[kind].filter((item) => wanted.has(key ? item[key] : item));
       if (chosen[kind].length !== wanted.size) {
         return { error: 'An item in the form is not in this backup. Reload the page and try again.' };
       }
     }
-    if (!(chosen.folders.length + chosen.volumes.length + chosen.databases.length)) return { error: NOTHING_TICKED };
-    let target = null;
+    if (move) {
+      chosen.folders = move.at ? [{ name: move.at, path: move.at }] : [];
+      chosen.volumes = [];
+      chosen.databases = move.database ? [`${SITE_PREFIX}${move.name}`] : [];
+    } else if (!(chosen.folders.length + chosen.volumes.length + chosen.databases.length)) return { error: NOTHING_TICKED };
+    let target = move?.folder ?? null;
     if (mode === 'folder') {
       const { path, error } = cleanTarget(targetFolder);
       if (error) return { error };
@@ -202,22 +235,35 @@ export function createRestores(context) {
           `INSERT INTO restores (server_id, backup_id, backup_name, mode, target_folder, items, state, created_at)
            VALUES (?, ?, ?, ?, ?, ?, 'queued', ?)`,
         )
-        .run(server.id, backup.id, backup.file_name, mode, target, JSON.stringify(chosen), Date.now()).lastInsertRowid,
+        .run(
+          server.id,
+          backup.id,
+          backup.file_name,
+          // A move is kept as 'inplace' with a target folder.
+          move ? 'inplace' : mode,
+          target,
+          JSON.stringify({
+            ...chosen,
+            ...(move && { move: { site: move.name, from: move.from, to: move.folder, database: move.login?.database ?? null } }),
+          }),
+          Date.now(),
+        ).lastInsertRowid,
     );
     let done;
     const job = {
       id,
       serverId: server.id,
       bytes: 0,
-      phase: mode === 'smart' ? 'check' : safety && mode === 'inplace' ? 'safety' : 'send',
+      phase: mode === 'smart' || move ? 'check' : safety && mode === 'inplace' ? 'safety' : 'send',
       step: null,
+      steps: [],
       reason: null,
       stop: null,
       done: new Promise((resolve) => (done = resolve)),
     };
     jobs.set(server.id, job);
     context.preflight?.drop(server.id);
-    runJob(job, server, backup, { mode, target, safety: safety && mode !== 'folder', ...chosen })
+    runJob(job, server, backup, { mode, target, safety: safety && mode !== 'folder', move, ...chosen })
       .catch((error) => console.error(`Restore ${id} stopped: ${error.message}`))
       .finally(() => {
         if (jobs.get(job.serverId) === job) jobs.delete(job.serverId);
@@ -238,7 +284,10 @@ export function createRestores(context) {
 
   /** Runs a script and returns its report and exit code. */
   async function report(job, conn, command, problems, keep) {
-    const step = (text) => (job.step = text);
+    const step = (text) => {
+      job.step = text;
+      job.steps.push(text);
+    };
     const marker = newBackupMarker();
     const remote = await stream(conn, command(marker));
     if (keep) job.stop = () => remote.abort();
@@ -324,13 +373,56 @@ export function createRestores(context) {
     }
   }
 
+  /** A temporary folder on the server, with room for size bytes. */
+  async function makeTemp(conn) {
+    const prepared = await run(conn, PREPARE);
+    const [made, free] = prepared.stdout.trim().split('\n');
+    if (prepared.code !== 0 || !made) throw new RestoreError('Could not make a temporary folder in /var/tmp on the server.');
+    return { made, free: Number(free) };
+  }
+
+  /** What a script of a move reads on stdin: only a typed login. */
+  const moveData = ({ name, login }) => (marker) =>
+    login
+      ? loginData(marker, [{ databaseId: `${SITE_PREFIX}${name}`, ...login }], valueFiles(login))
+      : '';
+
+  /** Looks at the target of a move before anything else happens. */
+  async function checkMove(job, server, conn, access, move, problems) {
+    const { made } = await makeTemp(conn);
+    const data = moveData(job.move);
+    const checked = await report(
+      job,
+      conn,
+      (marker) =>
+        asRoot(access, moveCheckScript(made, move, marker, { logins: Boolean(job.move.login) }), sudoPassword(conn), data(marker)),
+      problems,
+      true,
+    );
+    check(job);
+    if (checked.refused) throw new RestoreError(checked.refused.replace(/ Nothing was changed on the server\.$/, ''));
+    if (!checked.complete) {
+      await removeTemp(conn, server, access, made);
+      throw new RestoreError('The target could not be checked on the server.');
+    }
+  }
+
   /** Saves what will be overwritten, and keeps the restore from going on when that fails. */
-  async function saveFirst(job, server, selection, notes) {
+  async function saveFirst(job, server, selection, notes, extra) {
     job.phase = 'safety';
     job.stop = () => backups.abort(server.id, job.reason);
     const empty = !(selection.folders.length + selection.volumes.length + selection.databases.length);
-    const saved = empty ? { nothing: true } : await backups.safetyBackup(server.id, selection);
+    const saved = empty ? { nothing: true } : await backups.safetyBackup(server.id, selection, extra);
     check(job);
+    // What a restore imports over must be in it, or there is no way back.
+    const wanted = selection.databases.filter((id) => id.startsWith(SITE_PREFIX));
+    if (!saved.error && wanted.length) {
+      const row = saved.id && db.prepare('SELECT contents FROM backups WHERE id = ?').get(saved.id);
+      const held = row?.contents ? JSON.parse(row.contents).databases : [];
+      if (!wanted.every((id) => held.includes(id))) {
+        saved.error = 'The database of a site could not be saved. Is mysqldump on the server?';
+      }
+    }
     if (saved.error) {
       throw new SafetyError(
         `The safety backup did not work, so nothing was restored: ${saved.error.replace(/\.$/, '')}. You can untick it and try again.`,
@@ -364,6 +456,7 @@ export function createRestores(context) {
       check(job);
       access = await detectSudo(conn, server);
       check(job);
+      const shared = Boolean(server.info && JSON.parse(server.info).shared);
       let live = null;
       const manifest = backup.manifest ? JSON.parse(backup.manifest) : null;
       if (order.mode === 'smart' || (safety && coldVolumes(backup, order.volumes).length)) {
@@ -372,19 +465,53 @@ export function createRestores(context) {
       }
       if (order.mode === 'smart') {
         const stamp = `${new Date().toISOString().slice(0, 19).replace('T', '-').replaceAll(':', '')}-${job.id}`;
-        const plan = planRestore(manifest, order, live, { side: `/var/restore-${stamp}` });
+        const plan = planRestore(manifest, order, live, { side: `/var/restore-${stamp}`, shared });
         problems.push(...plan.problems);
         notes.push(...plan.warnings, ...plan.notes);
-        order = { mode: 'smart', plan, stamp, ...planItems(plan) };
+        order = { mode: 'smart', safety, plan, stamp, ...planItems(plan) };
         if (!(order.folders.length + order.volumes.length + order.databases.length)) {
           throw new RestoreError(['Nothing can be restored on this server.', ...plan.warnings].join(' '));
         }
       }
       order.cold = coldVolumes(backup, order.volumes);
+      // Where each site database goes, and what the safety backup needs to know of it.
+      let extra;
+      let logins = [];
+      if (order.mode === 'move') {
+        const { name, at, folder, login, database } = order.move;
+        const databaseId = `${SITE_PREFIX}${name}`;
+        job.move = { name, login };
+        order.move = { name, at, folder, database: login?.database ?? null, shared, hasDatabase: database };
+        job.phase = 'check';
+        await checkMove(job, server, conn, access, order.move, problems);
+        extra = {
+          sites: { [databaseId]: { folder, database: login?.database ?? null } },
+          logins: login ? [{ databaseId, ...login }] : [],
+        };
+      } else if (order.mode !== 'folder') {
+        const placed = placeSites(db, context.logins, server.id, manifest, order.databases);
+        if (placed.error) throw new RestoreError(placed.error);
+        order.sites = placed.sites;
+        logins = placed.sites.flatMap((site) => site.login ?? []);
+        extra = {
+          sites: Object.fromEntries(
+            placed.sites.map(({ id, folder, database, login }) => [
+              id,
+              { folder, database, host: login?.host, port: login?.port, socket: login?.socket },
+            ]),
+          ),
+          logins,
+        };
+      }
       if (safety) {
         // It can take long, and it uses a connection of its own.
         conn.end();
-        await saveFirst(job, server, overwritten(order, manifest, live), notes);
+        // A move overwrites the target, not the place that the backup was made from.
+        const selection =
+          order.mode === 'move'
+            ? { folders: order.folders.length ? [order.move.folder] : [], volumes: [], databases: order.databases }
+            : overwritten(order, manifest, live);
+        await saveFirst(job, server, selection, notes, extra);
         conn = await connect(server, { crypto });
         job.stop = () => conn.end();
         check(job);
@@ -397,12 +524,10 @@ export function createRestores(context) {
       source.on('error', () => {});
       check(job);
 
-      const prepared = await run(conn, PREPARE);
-      const [made, free] = prepared.stdout.trim().split('\n');
-      if (prepared.code !== 0 || !made) throw new RestoreError('Could not make a temporary folder in /var/tmp on the server.');
+      const { made, free } = await makeTemp(conn);
       dir = made;
       check(job);
-      if (Number(free) * 1024 < size + RESERVE) {
+      if (free * 1024 < size + RESERVE) {
         const need = Math.ceil((size + RESERVE) / 1024 / 1024);
         throw new RestoreError(`There is not enough free space in /var/tmp on the server. ${need} MB are needed.`);
       }
@@ -423,7 +548,10 @@ export function createRestores(context) {
       job.phase = 'apply';
       job.stop = () => conn.end();
       let applied;
-      const logins = order.mode === 'folder' ? [] : context.logins.forDatabases(server.id, order.databases);
+      const saved = ['folder', 'move'].includes(order.mode)
+        ? []
+        : [...context.logins.forDatabases(server.id, order.databases.filter((id) => !id.startsWith(SITE_PREFIX))), ...logins];
+      const data = order.mode === 'move' ? moveData(job.move) : (marker) => loginData(marker, saved);
       try {
         applied = await report(
           job,
@@ -431,9 +559,9 @@ export function createRestores(context) {
           (marker) =>
             asRoot(
               access,
-              applyScript(dir, { ...order, logins: logins.length > 0 }, marker),
+              applyScript(dir, { ...order, safety, logins: saved.length > 0 || Boolean(job.move?.login) }, marker),
               sudoPassword(conn),
-              loginData(marker, logins),
+              data(marker),
             ),
           problems,
           false,
@@ -442,19 +570,29 @@ export function createRestores(context) {
         if (!(error instanceof SshError)) throw error;
         throw new RestoreError(APPLY_LOST);
       }
+      notes.push(...applied.notes);
       if (applied.refused) {
         failure = applied.refused;
       } else if (!applied.complete) {
-        failure = 'The restore did not finish on the server. Check the server.';
+        const why = job.reason ? `${job.reason} Check the server.` : 'The restore did not finish on the server. Check the server.';
+        failure = why + soFar(job, order);
       } else if (applied.nothing) {
         failure = 'Nothing was restored.';
       } else {
         state = problems.length ? 'partial' : 'done';
+        if (order.mode === 'move') {
+          notes.push(
+            'The address of the site did not change. Point the domain to the new place, or change the address inside WordPress by hand.',
+          );
+          if (job.move.login) {
+            notes.push('The login you typed is not saved. To undo the database later, wp-config.php or a login added by hand is used.');
+          }
+        }
       }
     } catch (error) {
       const why = job.reason ?? explain(error);
       if (job.phase === 'apply') {
-        failure = job.reason ? `${job.reason} Check the server.` : why;
+        failure = (job.reason ? `${job.reason} Check the server.` : why) + soFar(job, order);
       } else {
         failure = error instanceof SafetyError && !job.reason ? why : `${why} ${UNCHANGED}`;
         if (dir && !(await removeTemp(conn, server, access, dir))) {
@@ -475,6 +613,13 @@ export function createRestores(context) {
       Date.now(),
       job.id,
     );
+  }
+
+  /** What a restore of sites had begun when it was cut off. */
+  function soFar(job, order) {
+    if (!order.move && !order.sites?.length) return '';
+    const done = job.steps.length ? ` Begun until then: ${job.steps.join(' ')}` : ' No step was reported yet.';
+    return `${done} The restore goes on by itself on the server, so wait a few minutes before you check the site.`;
   }
 
   function explain(error) {

@@ -1,6 +1,8 @@
 // The remote half of a restore: POSIX sh scripts that receive, check and apply an archive.
 // Every value goes through shellQuote. Reports go to stderr behind a random marker.
 import { CONTAINER_FACTS, LOGIN_SH, MYSQL_NEEDS, POSTGRES_NEEDS } from './backup-script.js';
+import { moveReady, siteRestoreShell } from './restore-sites.js';
+import { SITE_NAME, siteShell } from './sites.js';
 import { shellQuote } from './ssh.js';
 
 const CONTAINER = /^[A-Za-z0-9][A-Za-z0-9_.-]*$/;
@@ -27,14 +29,31 @@ const SIZE = '$(wc -c <"$A" 2>/dev/null | tr -d \' \')';
 /** Makes the temporary folder and says how much room there is: two lines, path and KiB. */
 export const PREPARE = `${PATH}
 umask 077
-T=$(mktemp -d /var/tmp/server-manager.XXXXXXXX) || exit 91
+T=$(mktemp -d /var/tmp/server-manager.XXXXXXXX) || T=''
+# A login without root may not write there: then a folder in its home, outside every web root.
+if [ -z "$T" ] && [ "$(id -u)" != 0 ] && [ -n "$HOME" ]; then
+  h=$(cd -P "$HOME" 2>/dev/null && pwd -P)
+  case $h/ in
+    /|//|*/public_html/*|*/htdocs/*) ;;
+    *) T=$(mktemp -d "$h/.server-manager.XXXXXXXX") ;;
+  esac
+fi
+[ -n "$T" ] || exit 91
 printf '%s\\n' "$T"
 df -Pk "$T" | awk 'NR == 2 { print $4 }'`;
 
+// The folder is one that PREPARE made: in /var/tmp, or straight in the home folder of a login
+// without root. Anything else is never written to or removed.
 const head = (dir) => `${PATH}
 cd / || exit 90
 T=${shellQuote(dir)}
-case $T in ${TEMP}) ;; *) exit 92 ;; esac
+case $T in
+  ${TEMP}) case \${T#/var/tmp/} in */*) exit 92 ;; esac ;;
+  /?*/.server-manager.????????)
+    h=$(cd -P "$HOME" 2>/dev/null && pwd -P)
+    { [ "$(id -u)" != 0 ] && [ -n "$h" ] && [ "$h" != / ] && [ "$T" = "$h/\${T##*/}" ]; } || exit 92 ;;
+  *) exit 92 ;;
+esac
 A=$T/a.tar.gz`;
 
 /** Reads what the server is like now. It changes nothing. */
@@ -138,12 +157,52 @@ const dumpMember = (id) => {
   const container = rest.join(':');
   if (!['mysql', 'postgres'].includes(kind)) return null;
   if (where === 'host') return { kind, where, container: '', file: `databases/${kind}-host.sql` };
+  if (where === 'site') {
+    return kind === 'mysql' && SITE_NAME.test(container) ? { kind, where, container, file: `databases/mysql-site-${container}.sql` } : null;
+  }
   if (where !== 'docker' || !CONTAINER.test(container)) return null;
   return { kind, where, container, file: `databases/${kind}-docker-${container}.sql` };
 };
 
+const placeOf = (where, container) => {
+  if (where === 'site') return `of the site ${container}`;
+  return where === 'host' ? 'on the server' : `in container ${container}`;
+};
+
 export const databaseName = ({ kind, where, container }) =>
-  `${kind === 'mysql' ? 'MySQL' : 'PostgreSQL'} ${where === 'host' ? 'on the server' : `in container ${container}`}`;
+  `${kind === 'mysql' ? 'MySQL' : 'PostgreSQL'} ${placeOf(where, container)}`;
+
+const system = `system_folder() {
+  case $1 in ${[...SYSTEM_FOLDERS, ...SYSTEM_TREES.map((tree) => `${tree}/*`)].join('|')}) return 0 ;; esac
+  return 1
+}`;
+
+/** The checks of a move before the safety backup. loginData must be sent on stdin when logins. */
+export function moveCheckScript(dir, move, marker, { logins = false } = {}) {
+  return [
+    `M=${shellQuote(marker)}`,
+    head(dir),
+    'umask 077',
+    'trap \'rm -rf -- "$T"\' EXIT',
+    "trap 'exit 130' HUP INT TERM",
+    LOGIN_SH,
+    siteShell(shellQuote),
+    COMMON,
+    DATABASES,
+    system,
+    siteRestoreShell(),
+    ...(logins ? ['read_logins'] : []),
+    'exec </dev/null',
+    `s_target ${shellQuote(move.folder)} ${shellQuote(move.shared ? '1' : '')}`,
+    `s_target_login ${shellQuote(move.name)} ${shellQuote(move.database ?? '')}`,
+    `printf '%s complete\\n' "$M" >&2`,
+  ].join('\n');
+}
+
+/** site_ready or site_import for one site database of the order. */
+function siteCall(command, { name, folder, database }, last) {
+  return [command, ...[name, folder ?? '', database ?? '', last].map(shellQuote)].join(' ');
+}
 
 /** Checks the received file before anything is changed. */
 export function verifyScript(dir, size, { folders = [], volumes = [], databases = [] }, marker) {
@@ -335,7 +394,7 @@ function inPlace(folders) {
 }
 
 /** The commands of a plan, in its order. */
-function smartLines(steps, cold) {
+function smartLines(steps, cold, sites) {
   const lines = [];
   const say = (text) => lines.push(`step ${shellQuote(text)}`);
   const call = (name, ...args) => lines.push([name, ...args.map(shellQuote)].join(' '));
@@ -366,6 +425,11 @@ function smartLines(steps, cold) {
     } else if (step.kind === 'database') {
       const db = dumpMember(step.id);
       if (!db) continue;
+      if (db.where === 'site') {
+        const site = sites.find((s) => s.name === db.container);
+        if (site) lines.push(siteCall('site_import', site, databaseName(db)));
+        continue;
+      }
       let box = shellQuote(db.container);
       if (step.project) {
         lines.push(`found=$(box_of ${shellQuote(step.project)} ${shellQuote(step.service)})`);
@@ -402,6 +466,7 @@ chmod 700 "$G" || refused "The folder could not be closed to other users: $G"
 const APPLY = String.raw`
 [ -f "$A" ] && [ -f "$T/list" ] || refused 'The backup is no longer in the temporary folder.'
 did=''
+keep=--keep-directory-symlink
 : >"$T/members"
 
 want() { if m=$(member "$1"); then printf '%s\n' "$m" >>"$T/members"; fi; }
@@ -411,7 +476,7 @@ want_volume() { if m=$(volume_path "$1" "$2"); then printf '%s\n' "$m" >>"$T/mem
 unpack() {
   into=$1; strip=$2; shift 2
   if [ -n "$gnu" ]; then
-    tar -xzf "$A" -C "$into" -p --numeric-owner --keep-directory-symlink --no-unquote \
+    tar -xzf "$A" -C "$into" -p --numeric-owner $keep --no-unquote \
       --strip-components="$strip" -- "$@" >/dev/null 2>"$T/tarerr"
   else
     # BusyBox reads names as patterns.
@@ -767,6 +832,7 @@ postgres_back() {
  */
 export function applyScript(dir, order, marker) {
   const { mode, target, folders = [], volumes = [], databases = [], login = '', stamp = 'restore' } = order;
+  const { sites = [], move = null, safety = false } = order;
   // Volumes of a safety backup that no container was running on.
   const cold = order.cold ?? [];
   const inplace = mode !== 'folder';
@@ -779,7 +845,9 @@ export function applyScript(dir, order, marker) {
     ...(logins ? [] : ['exec </dev/null']),
     'umask 022',
     "stopped=''",
-    inplace ? 'cleanup() { start_stopped; ssh_check; keys_back; rm -rf -- "$T"; }' : 'cleanup() { rm -rf -- "$T"; }',
+    inplace
+      ? 'cleanup() { start_stopped; ssh_check; keys_back; [ -z "${TMPCFG:-}" ] || rm -f -- "$TMPCFG"; rm -rf -- "$T"; }'
+      : 'cleanup() { rm -rf -- "$T"; }',
     'trap cleanup EXIT',
     "trap 'exit 130' INT TERM",
     ...(inplace ? [LOGIN_SH] : []),
@@ -791,23 +859,39 @@ export function applyScript(dir, order, marker) {
   if (inplace) {
     lines.push(`MYSQL_IMPORT=${shellQuote(MYSQL_IMPORT)}`, `POSTGRES_IMPORT=${shellQuote(POSTGRES_IMPORT)}`);
     lines.push(`LOGIN=${shellQuote(login)}`, `STAMP=${shellQuote(stamp)}`, VOLUMES, DATABASES, REACHABLE);
-    if (mode === 'smart') lines.push(SMART, ...smartLines(order.plan.steps, cold));
+    if (move || sites.length) lines.push(siteShell(shellQuote), system, siteRestoreShell());
+    if (sites.length) {
+      // Every site database is checked before the first change.
+      const back = mode === 'smart' ? order.plan.steps.filter((s) => s.kind === 'folders').flatMap((s) => s.folders) : folders;
+      lines.push(': >"$T/chosen"');
+      for (const at of new Set(back.flatMap(({ name, path }) => [name, path]))) {
+        lines.push(`printf '%s\\n' ${shellQuote(at)} >>"$T/chosen"`);
+      }
+      for (const site of sites) lines.push(siteCall('site_ready', site, safety ? '1' : ''));
+    }
+    if (move) {
+      const name = databaseName({ kind: 'mysql', where: 'site', container: move.name });
+      lines.push(
+        moveReady(move),
+        ...(safety ? ['echo 1 >"$D/safety"'] : []),
+        ['move_apply', ...[move.name, move.hasDatabase ? '1' : '', name].map(shellQuote)].join(' '),
+      );
+    } else if (mode === 'smart') lines.push(SMART, ...smartLines(order.plan.steps, cold, sites));
     else {
       lines.push(...inPlace(folders));
       for (const { name, path } of volumes) {
         lines.push(`volume_back ${shellQuote(name)} ${shellQuote(path ?? '')} '' ${cold.includes(name) ? 1 : "''"}`);
       }
       for (const db of dumps) {
-        lines.push(`${db.kind}_back ${shellQuote(db.container)} ${shellQuote(db.file)} ${shellQuote(databaseName(db))}`);
+        const site = db.where === 'site' && sites.find((s) => s.name === db.container);
+        if (site) lines.push(siteCall('site_import', site, databaseName(db)));
+        else if (db.where !== 'site') lines.push(`${db.kind}_back ${shellQuote(db.container)} ${shellQuote(db.file)} ${shellQuote(databaseName(db))}`);
       }
     }
   } else {
     lines.push(
       `G=${shellQuote(target)}`,
-      `system_folder() {
-  case $1 in ${[...SYSTEM_FOLDERS, ...SYSTEM_TREES.map((tree) => `${tree}/*`)].join('|')}) return 0 ;; esac
-  return 1
-}`,
+      system,
       INTO_FOLDER,
       ...wants(folders),
     );

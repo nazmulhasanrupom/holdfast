@@ -1,5 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { isIP } from 'node:net';
+import { nameSites, saveFoundSites, siteRows, validFolder } from './sites.js';
 import { SshError, asRoot, connect, detectSudo, run, sudoPassword } from './ssh.js';
 
 export const FOLDERS = ['/etc', '/home', '/root', '/opt', '/srv', '/var/www', '/var/spool/cron'];
@@ -121,6 +122,31 @@ if running 'mysqld mariadbd' && { have mysqldump || have mariadb-dump; }; then e
 if running 'postgres postmaster'; then
   for f in "$(command -v pg_dumpall)" /usr/lib/postgresql/*/bin/pg_dumpall /usr/pgsql-*/bin/pg_dumpall; do
     if [ -x "$f" ]; then echo postgres; break; fi
+  done
+fi
+
+# Web roots of shared hosting, only for a login without root. wp-config.php is not read here.
+if [ "$(id -u)" != 0 ]; then
+  s webroots
+  seen='|'
+  for d in "$HOME"/www/*/public_html /home/customer/www/*/public_html "$HOME"/public_html "$HOME"/domains/*/public_html "$HOME"/htdocs; do
+    [ -d "$d" ] && [ -r "$d" ] && [ -x "$d" ] || continue
+    case $d in *[[:cntrl:]]*) continue ;; esac
+    real=$(readlink -f "$d" 2>/dev/null)
+    [ -n "$real" ] || real=$d
+    case $seen in *"|$real|"*) continue ;; esac
+    seen="$seen$real|"
+    wp=''; above=''
+    p=$(dirname "$d")/wp-config.php
+    if [ -e "$d/wp-config.php" ] || [ -h "$d/wp-config.php" ]; then wp=1
+    elif [ -h "$p" ]; then wp=1
+    elif [ -f "$p" ]; then wp=1; above=$p
+    fi
+    size=''
+    if [ -n "$TO" ] && [ $(($(date +%s) - start)) -lt 40 ]; then
+      out=$(timeout 10 du -skx "$d/" 2>/dev/null) && size=$(printf '%s\n' "$out" | awk 'NR == 1 {print $1}')
+    fi
+    printf '%s\t%s\t%s\t%s\n' "$d" "$wp" "$above" "$size"
   done
 fi
 
@@ -259,11 +285,22 @@ function containerDatabases(containers) {
 }
 
 export function databaseId({ kind, where, container }) {
-  return where === 'docker' ? `${kind}:docker:${container}` : `${kind}:host`;
+  return where === 'host' ? `${kind}:host` : `${kind}:${where}:${container}`;
 }
 
-/** Turns the output of the discovery script into facts. Pure. */
-export function parseDiscovery(text, marker) {
+function parseWebRoots(lines) {
+  return table(lines, 4)
+    .map(([root, wp, above, size]) => ({
+      root: validFolder(root),
+      config: above ? validFolder(above) : null,
+      wordpress: wp === '1',
+      sizeKb: number(size),
+    }))
+    .filter((site) => site.root && /\/(public_html|htdocs)$/.test(site.root));
+}
+
+/** Turns the output of the discovery script into facts. rows: the site databases saved before. Pure. */
+export function parseDiscovery(text, marker, rows = []) {
   const sections = split(text, marker);
   const lines = (name) => sections.get(name) ?? [];
   const first = (name) => lines(name)[0]?.trim() || null;
@@ -285,7 +322,19 @@ export function parseDiscovery(text, marker) {
   const folders = table(lines('folders'), 2)
     .filter(([path]) => FOLDERS.includes(path))
     .map(([path, size]) => ({ path, sizeKb: number(size) }));
-  const docker = first('docker');
+  const docker = /^\d[\w.+~-]*$/.test(first('docker') ?? '') ? first('docker') : null;
+  const siteFolders = nameSites(parseWebRoots(lines('webroots')), rows);
+  // Web roots, no root and no Docker: the rest of the machine belongs to the host.
+  const shared = siteFolders.length > 0 && !docker;
+  const own = siteFolders.flatMap((site) => [
+    { path: site.root, sizeKb: site.sizeKb },
+    ...(site.config ? [{ path: site.config, sizeKb: null }] : []),
+  ]);
+  // There, only the sites and their databases are ticked to begin with.
+  const others = (list) => (shared ? list.map((item) => ({ ...item, tick: false })) : list);
+  const siteDatabases = siteFolders
+    .filter((site) => site.wordpress)
+    .map((site) => ({ kind: 'mysql', where: 'site', container: site.name }));
 
   return {
     complete: sections.has('end'),
@@ -313,11 +362,17 @@ export function parseDiscovery(text, marker) {
       [...parseSites('nginx', lines('nginx')), ...parseSites('apache', lines('apache'))],
       (s) => `${s.server} ${s.name}`,
     ),
-    docker: docker && /^\d[\w.+~-]*$/.test(docker) ? docker : null,
+    docker,
     containers,
     volumes,
     gnuTar: /GNU tar/.test(first('tar') ?? ''),
-    candidates: { folders, volumes, databases: [...hostDatabases, ...containerDatabases(containers)] },
+    shared,
+    siteFolders,
+    candidates: {
+      folders: [...own, ...others(folders.filter((folder) => !own.some((o) => o.path === folder.path)))],
+      volumes,
+      databases: [...siteDatabases, ...others([...hostDatabases, ...containerDatabases(containers)])],
+    },
   };
 }
 
@@ -340,10 +395,11 @@ async function attempt({ db, crypto }, id, job) {
     const marker = newMarker();
     const command = asRoot(access, discoveryScript(marker), sudoPassword(conn));
     const result = await run(conn, command, { timeoutMs: 90_000, maxBytes: 2 * 1024 * 1024 });
-    const { complete, ...info } = parseDiscovery(result.stdout, marker);
+    const { complete, ...info } = parseDiscovery(result.stdout, marker, siteRows(db, id));
     if (!complete) throw new SshError('The server did not return complete information. Refresh to try again.');
     // Settings changed while this ran: the next pass saves.
     if (job.again) return;
+    saveFoundSites(db, id, info.siteFolders);
     db.prepare(
       "UPDATE servers SET info = ?, info_state = 'ready', info_error = NULL, info_at = ? WHERE id = ?",
     ).run(JSON.stringify({ ...info, access }), Date.now(), id);

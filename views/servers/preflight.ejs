@@ -1,14 +1,14 @@
 <% const base = `/servers/${server.id}/backups`; %>
-<% const checkResult = check.running && !loginForm ? null : check.result; %>
+<% const checkResult = check.running && !loginForm && !siteForm ? null : check.result; %>
 <% const jobRuns = Boolean(poll.state || older?.running); %>
 <%# A page that reloads by itself would wipe a half-typed password. %>
-<% const mayType = Boolean(loginForm) || (!check.running && !jobRuns); %>
+<% const mayType = Boolean(loginForm || siteForm) || (!check.running && !jobRuns); %>
 <% const lines = [...(checkResult?.lines ?? [])]; %>
 <% if (loginForm && !lines.some((entry) => entry.databaseId === loginForm.databaseId)) { lines.push({ status: 'problem', title: 'Database login', what: 'The login was not saved.', databaseId: loginForm.databaseId }); } %>
 <section class="card" aria-labelledby="check-title">
   <h2 id="check-title">Backup check</h2>
   <% if (check.running) { %>
-    <p class="verdict" role="status"<% if (!loginForm) { %> data-poll="<%= base %>/check/state" data-state="<%= check.seq %>:1"<% } %>><span class="status status-busy">Checking the server…</span></p>
+    <p class="verdict" role="status"<% if (!loginForm && !siteForm) { %> data-poll="<%= base %>/check/state" data-state="<%= check.seq %>:1"<% } %>><span class="status status-busy">Checking the server…</span></p>
   <% } else if (!checkResult) { %>
     <p>Not checked yet. The check looks whether a backup of the saved choice would work. It changes nothing on the server.</p>
   <% } else { %>

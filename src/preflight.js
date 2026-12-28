@@ -5,6 +5,7 @@ import { emptySelection, savedSettings } from './backup.js';
 import { newBackupMarker, preflightScript } from './backup-script.js';
 import { cleanLogin, testDatabase } from './db-logins.js';
 import { GoogleError } from './google.js';
+import { SITE_PREFIX, siteSpec } from './sites.js';
 import { SshError, asRoot, connect, detectSudo, run, sudoPassword } from './ssh.js';
 
 const MAX_CHECK_MS = 10 * 60_000;
@@ -24,8 +25,11 @@ const NOTHING = 'Everything. No backup can be made.';
 
 class CheckError extends Error {}
 
-export const databaseLabel = ({ kind, where, container }) =>
-  `${kind === 'mysql' ? 'MySQL or MariaDB' : 'PostgreSQL'} ${where === 'host' ? 'on the server' : `in container ${container}`}`;
+export const databaseLabel = ({ kind, where, container }) => {
+  const engine = kind === 'mysql' ? 'MySQL or MariaDB' : 'PostgreSQL';
+  if (where === 'site') return `${engine} of the site ${container}`;
+  return `${engine} ${where === 'host' ? 'on the server' : `in container ${container}`}`;
+};
 
 const labelOf = (id) => {
   const [kind, where, ...rest] = id.split(':');
@@ -47,7 +51,7 @@ const problem = (title, what, missing, todo, more) => line('problem', title, wha
 
 /** The answers of preflightScript. */
 function parse(stdout, marker) {
-  const facts = { end: false, docker: null, free: null, tools: [], items: new Map() };
+  const facts = { end: false, docker: null, free: null, homeTemp: false, tools: [], items: new Map() };
   let item = null;
   for (const text of stdout.split('\n')) {
     if (!text.startsWith(`${marker} `)) continue;
@@ -57,6 +61,7 @@ function parse(stdout, marker) {
     if (word === 'end') facts.end = true;
     else if (word === 'docker') facts.docker = value;
     else if (word === 'free') facts.free = number;
+    else if (word === 'temp') facts.homeTemp = value === 'home';
     else if (word === 'tool') facts.tools.push(clean(value));
     else if (word === 'item') {
       item = { problems: [], got: false, size: null, dump: null, running: null };
@@ -82,6 +87,7 @@ function pathLine(title, item, missing, todo) {
 }
 
 const sourceText = (source) => {
+  if (source === 'wp-config.php') return 'A test dump worked with the login in wp-config.php.';
   if (source === 'saved') return 'A test dump worked with the saved login.';
   if (source === 'container') return 'A test dump worked with the login of the container.';
   if (source === 'server') return 'A test dump worked.';
@@ -96,6 +102,15 @@ function databaseLine(id, item, tested) {
   }
   if (item?.running && item.running !== 'true') {
     return problem(title, 'The container is not running.', NO_DATABASE, 'Start the container, or untick this database.', more);
+  }
+  // The login of a site database is changed in its own form, so there is none on this line.
+  if (id.startsWith(SITE_PREFIX)) {
+    if (!tested) return problem(title, 'This could not be checked.', NO_DATABASE, 'Check again.');
+    if (tested.ok) return ok(title, sourceText(tested.source));
+    const todo = tested.needsLogin
+      ? 'Use "Add a database by hand" below.'
+      : 'Check that the database runs and that mysqldump works on the server.';
+    return problem(title, clean(tested.message), NO_DATABASE, todo);
   }
   if (!tested) return problem(title, 'This could not be checked.', NO_DATABASE, 'Check again.', more);
   if (tested.needsLogin) {
@@ -123,7 +138,7 @@ function databaseLine(id, item, tested) {
 }
 
 /** The lines of everything on the server. failure: why the server could not be looked at. */
-function serverLines(selection, { facts, access, tested, failure }) {
+function serverLines(selection, { facts, access, tested, failure, shared }) {
   const items = [
     ...selection.folders.map((path, i) => ({ title: path, key: `f ${i}` })),
     ...selection.volumes.map((name, i) => ({ title: `Volume ${name}`, key: `v ${i}` })),
@@ -139,30 +154,36 @@ function serverLines(selection, { facts, access, tested, failure }) {
   }
 
   const lines = [ok('Server', 'The SSH login works.')];
-  lines.push(
-    access === 'none'
-      ? warning(
+  if (access === 'none' && shared) {
+    const what = 'This login cannot act as root, which is normal there. Your own files and databases are backed up.';
+    lines.push(ok('Shared hosting', what));
+  } else {
+    lines.push(
+      access === 'none'
+        ? warning(
           'Root access',
-          'This user cannot act as root.',
-          'Files and databases that only root can read.',
-          'Log in as root, or as a user that may use sudo.',
-        )
-      : ok('Root access', 'Holdfast can act as root.'),
-  );
+            'This user cannot act as root.',
+            'Files and databases that only root can read.',
+            'Log in as root, or as a user that may use sudo.',
+          )
+        : ok('Root access', 'Holdfast can act as root.'),
+    );
+  }
   if (!facts) return lines;
 
   const dumps = selection.databases.reduce((sum, id, i) => sum + (facts.items.get(`d ${i}`)?.dump ?? 0), 0);
   if (selection.databases.length) {
     const free = facts.free === null ? 'The free space could not be read.' : `${sizeText(facts.free)} are free.`;
+    const folder = facts.homeTemp ? 'A folder in your home folder' : '/var/tmp';
     lines.push(
       facts.free !== null && dumps > facts.free
         ? warning(
             'Temporary folder',
-            `The databases take about ${sizeText(dumps)} and /var/tmp has ${sizeText(facts.free)} free.`,
+            `The databases take about ${sizeText(dumps)} and ${folder.replace(/^A/, 'a')} has ${sizeText(facts.free)} free.`,
             'Database copies that do not fit.',
             'Free space on the server.',
           )
-        : ok('Temporary folder', `/var/tmp can be used. ${free}`),
+        : ok('Temporary folder', `${folder} ${facts.homeTemp ? 'is used, because /var/tmp cannot be' : 'can be used'}. ${free}`),
     );
   }
   if (facts.tools.length) {
@@ -262,7 +283,8 @@ export function createPreflight(context) {
 
   /** What the server says about the selection. Stops early when the job is dropped. */
   async function look(job, server, selection) {
-    const seen = { facts: null, access: null, tested: new Map(), failure: null };
+    const shared = Boolean(server.info && JSON.parse(server.info).shared);
+    const seen = { facts: null, access: null, tested: new Map(), failure: null, shared };
     try {
       job.conn = await connectTo(server, () => !job.dropped);
       if (job.dropped || job.timedOut) throw new CheckError(TOO_LONG);
@@ -279,7 +301,7 @@ export function createPreflight(context) {
         if (running && running !== 'true') continue;
         if (job.dropped) break;
         const login = context.logins.get(server.id, id);
-        seen.tested.set(i, await testDatabase(job.conn, seen.access, id, login));
+        seen.tested.set(i, await testDatabase(job.conn, seen.access, id, login, siteSpec(db, server.id, id)));
       }
     } catch (error) {
       if (!job.dropped) seen.failure = job.timedOut ? TOO_LONG : explain(error);
@@ -382,13 +404,13 @@ export function createPreflight(context) {
       };
     },
     /** Tries a login that was typed in. Saves nothing. Returns {} or { error }. */
-    async testLogin(server, databaseId, entered) {
+    async testLogin(server, databaseId, entered, site = siteSpec(db, server.id, databaseId)) {
       const { login, error } = cleanLogin(entered);
       if (error) return { error };
       let conn = null;
       try {
         conn = await connectTo(server);
-        const tested = await testDatabase(conn, await detectSudo(conn, server), databaseId, login);
+        const tested = await testDatabase(conn, await detectSudo(conn, server), databaseId, login, site);
         if (tested.ok && tested.source === 'saved') return {};
         if (tested.ok) return { error: 'This login did not work, so it was not saved. The database can be read without it.' };
         return {

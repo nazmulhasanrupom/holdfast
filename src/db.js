@@ -305,6 +305,18 @@ export const migrations = [
    ALTER TABLE backups ADD COLUMN parent_id INTEGER REFERENCES backups(id) ON DELETE SET NULL;`,
   // 1: a part that Retry made. It stays 1 when the first backup is deleted and parent_id is cleared.
   `ALTER TABLE backups ADD COLUMN part INTEGER NOT NULL DEFAULT 0;`,
+  // The databases of sites on shared hosting. db_name is null while the login is read from
+  // wp-config.php in the folder; a typed one has its name here and its login in database_logins.
+  `CREATE TABLE site_databases (
+     server_id INTEGER NOT NULL REFERENCES servers(id) ON DELETE CASCADE,
+     database_id TEXT NOT NULL,
+     folder TEXT,
+     db_name TEXT,
+     host TEXT,
+     port INTEGER,
+     socket TEXT,
+     PRIMARY KEY (server_id, database_id)
+   );`,
 ];
 
 export function openDb(dataDir) {

@@ -2,6 +2,7 @@ import { Router } from 'express';
 import { BACKUP_RUNNING, cleanTarget, restorableItems } from '../restore.js';
 import { RESTORING, backupRows } from '../backup.js';
 import { planRestore } from '../restore-plan.js';
+import { movableSites } from '../restore-sites.js';
 import { databaseName } from '../restore-script.js';
 import { holdsData, partsOf, rootOf, unitState } from '../retry.js';
 import { bytes, holds, list } from './backups.js';
@@ -54,9 +55,12 @@ export function restoresRoutes(context) {
   /** The server to restore to: the chosen one, or the one of the backup. */
   const targetOf = (value, server) => (value ? findServer(db, String(value)) : null) ?? server;
 
-  function page(res, status, server, backup, { error = null, form = null, to = server } = {}) {
+  const infoOf = (server) => (server.info ? JSON.parse(server.info) : {});
+
+  function page(res, status, server, backup, { error = null, form = null, to = server, move = null } = {}) {
     const items = restorableItems(db, backup);
     const manifest = backup.manifest ? JSON.parse(backup.manifest) : null;
+    const target = infoOf(to);
     const check = restores.checkOf(to.id);
     res.status(status).render('servers/restore', {
       title: server.name,
@@ -76,7 +80,11 @@ export function restoresRoutes(context) {
       servers: db.prepare('SELECT id, name FROM servers ORDER BY name').all(),
       told: manifest?.server ?? null,
       check,
-      plan: planRestore(manifest, items, check?.live ?? null),
+      plan: planRestore(manifest, items, check?.live ?? null, { shared: Boolean(target.shared) }),
+      sources: movableSites(manifest, items),
+      targets: target.siteFolders ?? [],
+      // A typed password is never sent back.
+      move: move ?? { source: '', site: '', folder: '', login: 'config', database: '', host: '', username: '', confirm: '' },
       guessed: items.guessed,
       groups: [
         ['Folders', 'folder', items.folders.map((f) => ({ value: f.name, label: f.path === f.name ? f.name : `${f.name} (${f.path})` }))],
@@ -126,6 +134,7 @@ export function restoresRoutes(context) {
     withBackup((req, res, server, backup) => {
       const body = req.body ?? {};
       const smart = body.mode === 'smart';
+      if (body.mode === 'move') return startMove(res, server, backup, body);
       const to = smart ? targetOf(body.to, server) : server;
       const form = {
         folder: list(body.folder),
@@ -159,6 +168,29 @@ export function restoresRoutes(context) {
       res.redirect(303, `/servers/${to.id}/backups`);
     }),
   );
+
+  /** "Move a site to another place". The target server is confirmed by typing its name. */
+  function startMove(res, server, backup, body) {
+    const to = targetOf(body.to, server);
+    const move = Object.fromEntries(
+      ['source', 'site', 'folder', 'database', 'host', 'username', 'confirm'].map((key) => [key, String(body[key] ?? '')]),
+    );
+    move.login = body.login === 'typed' ? 'typed' : 'config';
+    const safety = body.safety === 'on';
+    const refuse = (error, status = 400) => page(res, status, server, backup, { error, to, move });
+    if (body.to && String(to.id) !== String(body.to)) return refuse('That server no longer exists.');
+    if (move.confirm !== to.name) return refuse(`Type the server name exactly: ${to.name}`);
+    const login = move.login === 'typed' ? { ...move, password: String(body.password ?? '') } : null;
+    const { error } = restores.startRestore(to.id, backup.id, {
+      mode: 'move',
+      from: server.id,
+      safety,
+      move: { source: move.source, folder: move.site || move.folder, login },
+    });
+    if (error) return refuse(error, error === RESTORING || error === BACKUP_RUNNING ? 409 : 400);
+    res.flash('success', 'Move started.');
+    res.redirect(303, `/servers/${to.id}/backups`);
+  }
 
   return router;
 }

@@ -1,6 +1,6 @@
 import { Router } from 'express';
 import { field } from '../auth.js';
-import { BUSY, NO_SAVED_PERMISSION, RATES, SKIPPED_BUSY, changeOf } from '../scan/engine.js';
+import { BUSY, NO_SAVED_PERMISSION, RATES, SKIPPED_BUSY, changeOf, isShared } from '../scan/engine.js';
 import {
   REPORT_CSP,
   SEVERITIES,
@@ -106,7 +106,7 @@ export function scansRoutes(context) {
     const servers = db
       .prepare('SELECT id, name, host, info FROM servers ORDER BY name COLLATE NOCASE')
       .all()
-      .map((server) => ({ ...server, sites: scans.sitesOf(server) }));
+      .map((server) => ({ ...server, shared: isShared(server), sites: scans.sitesOf(server) }));
     res.status(status).render('scans/form', {
       title: 'New security check',
       servers,
@@ -127,8 +127,11 @@ export function scansRoutes(context) {
 
   router.get('/checks/new', (req, res) => {
     const server = typeof req.query.server === 'string' ? findServer(db, req.query.server) : undefined;
+    // Shared hosting is not checked itself, so its first site is picked.
+    const site = isShared(server) ? scans.sitesOf(server)[0] : null;
+    const pick = !server ? '' : !isShared(server) ? `${server.id}` : site ? `${server.id}:${site}` : '';
     formPage(res, 200, {
-      pick: server ? `${server.id}` : '',
+      pick,
       url: '',
       // A slow group is off, unless the last check of this server had it.
       groups: scans.groups().filter((g) => !g.optIn || savedGroups(server).includes(g.id)).map((g) => g.id),

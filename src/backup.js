@@ -12,6 +12,7 @@ import { databaseId } from './discovery.js';
 import { GoogleError } from './google.js';
 import { inspectArchive } from './inspect.js';
 import { BUSY, EMPTY, retryPlan } from './retry.js';
+import { SITE_PREFIX, siteRows, siteSpec, siteSpecs } from './sites.js';
 import { SshError, asRoot, connect, detectSudo, shellQuote, stream, sudoPassword } from './ssh.js';
 
 export const DISK_FOLDER = 'server-manager-backups';
@@ -40,7 +41,7 @@ class NothingToSave extends Error {}
 
 /** Collects the marked lines of stderr. Everything else there is noise from tools. */
 export function readReport(stderr, marker, problems, { step } = {}) {
-  const report = { complete: false, refused: null, nothing: false, items: [] };
+  const report = { complete: false, refused: null, nothing: false, items: [], notes: [] };
   let rest = '';
   let more = 0;
   const clean = (text) => [...text.replace(/\p{Cc}/gu, ' ')].slice(0, MAX_LINE).join('');
@@ -56,6 +57,9 @@ export function readReport(stderr, marker, problems, { step } = {}) {
       if (said === 'complete') report.complete = true;
       else if (said === 'nothing') report.nothing = true;
       else if (said.startsWith('step ')) step?.(clean(said.slice(5)));
+      else if (said.startsWith('note ')) {
+        if (report.notes.length < MAX_PROBLEMS) report.notes.push(clean(said.slice(5)));
+      }
       else if (item) report.items.push({ kind: item[1], index: Number(item[2]), path: item[3] });
       else if (said.startsWith('refused ')) report.refused = clean(said.slice(8));
       else if (said.startsWith('problem ')) {
@@ -105,14 +109,16 @@ export function cleanFolder(text) {
   return { path: clean };
 }
 
-/** What discovery found, from a row of the servers table. */
-export function candidatesOf(server) {
+/** What discovery found, from a row of the servers table. With db, the typed databases too. */
+export function candidatesOf(server, db = null) {
   const found = server.info ? JSON.parse(server.info).candidates : null;
-  return {
-    folders: found?.folders ?? [],
-    volumes: found?.volumes ?? [],
-    databases: (found?.databases ?? []).map((db) => ({ ...db, id: databaseId(db) })),
-  };
+  const databases = (found?.databases ?? []).map((item) => ({ ...item, id: databaseId(item) }));
+  for (const row of db ? siteRows(db, server.id) : []) {
+    if (!row.db_name || databases.some((item) => item.id === row.database_id)) continue;
+    const container = row.database_id.slice(SITE_PREFIX.length);
+    databases.push({ kind: 'mysql', where: 'site', container, id: row.database_id });
+  }
+  return { folders: found?.folders ?? [], volumes: found?.volumes ?? [], databases };
 }
 
 /** Checks what the form sent. Returns { selection } or { error }. */
@@ -304,7 +310,7 @@ export function createBackups(context) {
     return { ...result, kind: plan.kind };
   }
 
-  function addJob(id, serverId, target, selection, { safety = false } = {}) {
+  function addJob(id, serverId, target, selection, { safety = false, sites = {}, logins = [] } = {}) {
     let done;
     const job = {
       id,
@@ -312,6 +318,9 @@ export function createBackups(context) {
       target,
       selection,
       safety,
+      // Site databases that a restore places itself: their specs, and logins that are not saved.
+      sites,
+      logins,
       bytes: 0,
       head: [],
       headBytes: 0,
@@ -330,7 +339,7 @@ export function createBackups(context) {
    * The backup a restore makes first. The restore holds the lock of the server, so nothing else
    * can start. Returns { id }, { nothing: true } or { error }.
    */
-  async function safetyBackup(serverId, selection) {
+  async function safetyBackup(serverId, selection, { sites, logins } = {}) {
     if (closed) return { error: 'The app is stopping.' };
     if (jobs.has(serverId)) return { error: BUSY };
     const server = db.prepare('SELECT * FROM servers WHERE id = ?').get(serverId);
@@ -339,7 +348,7 @@ export function createBackups(context) {
     if (drive && drive.state !== 'connected') return { error: drive.error ?? DRIVE_ENDED };
     const target = drive ? 'drive' : 'disk';
     const id = insert(server, 'safety', target, 'queued', { accountId: drive?.account_id, selection });
-    const job = addJob(id, server.id, target, selection, { safety: true });
+    const job = addJob(id, server.id, target, selection, { safety: true, sites, logins });
     try {
       await runJob(job);
     } finally {
@@ -408,13 +417,17 @@ export function createBackups(context) {
       const access = await detectSudo(conn, server);
       check(job);
       const marker = newBackupMarker();
-      const logins = context.logins.forDatabases(server.id, job.selection.databases);
+      const logins = [
+        ...context.logins.forDatabases(server.id, job.selection.databases).filter((login) => !job.sites[login.databaseId]),
+        ...job.logins,
+      ];
       const command = asRoot(
         access,
         backupScript(job.selection, marker, {
           manifest: describe(job, server),
           safety: job.safety,
           logins: logins.length > 0,
+          sites: { ...siteSpecs(db, server.id, job.selection.databases), ...job.sites },
         }),
         sudoPassword(conn),
         loginData(marker, logins),
@@ -480,6 +493,15 @@ export function createBackups(context) {
     const first = parent && db.prepare('SELECT manifest FROM backups WHERE id = ?').get(parent)?.manifest;
     const partOf = first ? JSON.parse(first).backupId : null;
     const { name, host, port, username } = server;
+    // Where each site database belongs, never its login.
+    const sites = job.selection.databases
+      .filter((id) => id.startsWith(SITE_PREFIX))
+      .flatMap((id) => {
+        const site = job.sites[id] ?? siteSpec(db, server.id, id);
+        if (!site) return [];
+        const kind = site.database ? 'typed' : 'wordpress';
+        return [{ name: id.slice(SITE_PREFIX.length), folder: site.folder, kind, ...(site.database && { database: site.database }) }];
+      });
     return {
       format: 1,
       app: 'server-manager',
@@ -488,6 +510,7 @@ export function createBackups(context) {
       server: { name, host, port, username, os: info?.os?.name ?? null, hostname: info?.hostname ?? null },
       ...(job.safety && { safety: true }),
       ...(partOf && { partOf }),
+      ...(sites.length && { sites }),
     };
   }
 

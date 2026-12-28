@@ -14,6 +14,15 @@ import {
 } from '../backup.js';
 import { FOLDERS } from '../discovery.js';
 import { GoogleError } from '../google.js';
+import {
+  SITE_PREFIX,
+  cleanSiteDatabase,
+  placeSite,
+  removeSiteDatabase,
+  saveFoundSites,
+  saveSiteDatabase,
+  siteRows,
+} from '../sites.js';
 import { databaseLabel } from '../preflight.js';
 import { checkRetention, retentionOf, saveRetention } from '../retention.js';
 import { openProblems, partsOf, retryPlan, rootOf, unitState } from '../retry.js';
@@ -32,25 +41,26 @@ export const bytes = (value) => (value < 1024 ? `${value} bytes` : size(value / 
 
 /** The checkboxes and the typed folders, for a selection or for none saved yet. */
 function choices(candidates, selection) {
-  const ticked = (list, id) => !selection || list.includes(id);
+  // tick is false for what is not ticked while nothing is saved yet, on shared hosting.
+  const ticked = (list, id, found) => (selection ? list.includes(id) : found.tick !== false);
   const found = new Set(candidates.folders.map((f) => f.path));
   const folders = candidates.folders.map((f) => ({
     value: f.path,
     label: f.path,
     note: f.sizeKb === null ? '' : size(f.sizeKb),
-    checked: ticked(selection?.folders, f.path),
+    checked: ticked(selection?.folders, f.path, f),
   }));
   const volumes = candidates.volumes.map((v) => ({
     value: v.name,
     label: v.name,
     note: '',
-    checked: ticked(selection?.volumes, v.name),
+    checked: ticked(selection?.volumes, v.name, v),
   }));
   const databases = candidates.databases.map((d) => ({
     value: d.id,
     label: databaseLabel(d),
     note: '',
-    checked: ticked(selection?.databases, d.id),
+    checked: ticked(selection?.databases, d.id, d),
   }));
   const typed = [];
   const lost = (value, label = value) => ({ value, label, note: 'not found', checked: true });
@@ -155,8 +165,8 @@ export function backupsRoutes(context) {
     return { state, text, restoring: restoring.length > 0 };
   }
 
-  function page(res, status, server, { error = null, form = null, scheduleForm = null, keepForm = null, loginForm = null } = {}) {
-    const candidates = candidatesOf(server);
+  function page(res, status, server, { error = null, form = null, scheduleForm = null, keepForm = null, loginForm = null, siteForm = null } = {}) {
+    const candidates = candidatesOf(server, db);
     const { selection, schedule } = savedSettings(db, server.id);
     const info = server.info ? JSON.parse(server.info) : null;
     const what = choices(candidates, selection);
@@ -178,6 +188,14 @@ export function backupsRoutes(context) {
       what,
       unread: !info,
       noRoot: info?.access === 'none',
+      shared: Boolean(info?.shared),
+      // Information from before Holdfast looked for sites.
+      oldInfo: info?.access === 'none' && !info.siteFolders,
+      systemTicked: info?.shared ? what.folders.filter((f) => f.checked && FOLDERS.includes(f.value)).map((f) => f.value) : [],
+      typedSites: siteRows(db, server.id)
+        .filter((row) => row.db_name)
+        .map((row) => ({ ...row, label: databaseLabel({ kind: 'mysql', where: 'site', container: row.database_id.slice(SITE_PREFIX.length) }) })),
+      siteForm,
       schedule: scheduleForm ?? schedule ?? { enabled: false, frequency: 'daily', weekday: 1, day: 1, time: '03:00', timezone: '' },
       next: scheduler.next(server.id),
       keep: keepForm ?? retentionOf(db, server.id),
@@ -229,7 +247,7 @@ export function backupsRoutes(context) {
   /** The database that a login form names, when this server has it or it is saved to be backed up. */
   const knownDatabase = (server, value) => {
     const known = [
-      ...candidatesOf(server).databases.map((d) => d.id),
+      ...candidatesOf(server, db).databases.map((d) => d.id),
       ...(savedSettings(db, server.id).selection?.databases ?? []),
     ];
     return known.includes(value) ? value : null;
@@ -264,6 +282,63 @@ export function backupsRoutes(context) {
       logins.remove(server.id, databaseId);
       preflight.start(server.id, { changed: true });
       res.flash('success', 'The login is removed.');
+      back(res, server);
+    }),
+  );
+
+  router.post(
+    '/servers/:id/backups/database',
+    withServer(async (req, res, server) => {
+      const entered = {
+        folder: field(req, 'folder'),
+        database: field(req, 'database'),
+        host: field(req, 'host'),
+        username: field(req, 'username'),
+      };
+      // The password is never put back into the page.
+      const refuse = (error) => page(res, 400, server, { error, siteForm: entered });
+      const { entry, error } = cleanSiteDatabase(entered);
+      if (error) return refuse(error);
+      const found = server.info ? (JSON.parse(server.info).siteFolders ?? []) : [];
+      const { databaseId, folder } = placeSite(db, server.id, found, entry);
+      const login = { username: entered.username, password: field(req, 'password') };
+      const tested = await preflight.testLogin(server, databaseId, login, { ...entry, folder });
+      if (tested.error) return refuse(tested.error);
+      // The server may have been deleted while the database answered.
+      if (!findServer(db, server.id)) return res.redirect(303, '/servers');
+      const saved = logins.save(server.id, databaseId, login);
+      if (saved.error) return refuse(saved.error);
+      saveSiteDatabase(db, server.id, databaseId, { ...entry, folder });
+      // Adding it by hand is asking for it to be backed up.
+      const { selection } = savedSettings(db, server.id);
+      if (selection && !selection.databases.includes(databaseId)) {
+        saveSelection(db, server.id, { ...selection, databases: [...selection.databases, databaseId] });
+      }
+      preflight.start(server.id, { changed: true });
+      res.flash('success', 'The login works. The database is added.');
+      back(res, server);
+    }),
+  );
+
+  router.post(
+    '/servers/:id/backups/database/remove',
+    withServer((req, res, server) => {
+      const databaseId = field(req, 'database');
+      if (!siteRows(db, server.id).some((row) => row.db_name && row.database_id === databaseId)) {
+        return page(res, 400, server, { error: UNKNOWN_DATABASE });
+      }
+      logins.remove(server.id, databaseId);
+      removeSiteDatabase(db, server.id, databaseId);
+      const found = server.info ? (JSON.parse(server.info).siteFolders ?? []) : [];
+      const wordpress = found.filter((site) => site.wordpress && `${SITE_PREFIX}${site.name}` === databaseId);
+      // A WordPress site goes back to the login in wp-config.php. Another one leaves the selection.
+      saveFoundSites(db, server.id, wordpress);
+      const { selection } = savedSettings(db, server.id);
+      if (!wordpress.length && selection?.databases.includes(databaseId)) {
+        saveSelection(db, server.id, { ...selection, databases: selection.databases.filter((id) => id !== databaseId) });
+      }
+      preflight.start(server.id, { changed: true });
+      res.flash('success', 'The database is removed.');
       back(res, server);
     }),
   );
@@ -327,7 +402,7 @@ export function backupsRoutes(context) {
       };
       const { selection, error } = checkSelection(
         { ...form, folders: [...form.folders, ...typed] },
-        candidatesOf(server),
+        candidatesOf(server, db),
         savedSettings(db, server.id).selection,
       );
       if (error) return page(res, 400, server, { error, form });

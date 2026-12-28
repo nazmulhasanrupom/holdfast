@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { setImmediate as soon } from 'node:timers/promises';
 import { buildMessage } from '../src/mail.js';
-import { NO_SAVED_PERMISSION, SKIPPED_BUSY } from '../src/scan/engine.js';
+import { NO_SAVED_PERMISSION, SKIPPED_BUSY, SHARED_SERVER } from '../src/scan/engine.js';
 import { changeSince } from '../src/scan/report.js';
 import { startApp } from './fixtures/app.js';
 
@@ -250,6 +250,19 @@ test('a site name that moved away from its server is not scanned', async (t) => 
 
   assert.equal((await m.web.post(`/servers/${server}/delete`)).status, 303);
   assert.equal(m.scheduler.checks.job(target), null);
+});
+
+test('a schedule of a server that is shared hosting does not scan it', async (t) => {
+  const m = await setup(t);
+  const server = m.addServer('web');
+  const target = await m.scans.saveTarget({ serverId: server, options: { groups: ['web'] } });
+  await m.repeat(target);
+  m.db.prepare('UPDATE servers SET info = ? WHERE id = ?').run(JSON.stringify({ shared: true, siteFolders: [] }), server);
+  const scan = await m.due(target);
+  assert.deepEqual([scan.state, scan.error, m.calls.length], ['failed', SHARED_SERVER, 0]);
+  const form = await (await m.web.get(`/checks/new?server=${server}`)).text();
+  assert.ok(!form.includes(`<option value="${server}"`), form);
+  assert.match(form, /No site with a domain name was found/);
 });
 
 test('a run is skipped while the target is checked, and leaves a trace', async (t) => {

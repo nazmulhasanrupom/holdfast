@@ -28,7 +28,7 @@
     <% } %>
   <% } %>
   <% if (older?.running) { %>
-    <p class="hint" role="status"<% if (!loginForm) { %> data-poll="<%= base %>/older/state" data-state="<%= older.seq %>:1"<% } %>>Looking for older backups…</p>
+    <p class="hint" role="status"<% if (!loginForm && !siteForm) { %> data-poll="<%= base %>/older/state" data-state="<%= older.seq %>:1"<% } %>>Looking for older backups…</p>
   <% } else if (older?.error && !older.groups.length && older.error !== 'No backups were found there.') { %>
     <p class="hint"><%= older.error %></p>
   <% } %>
@@ -77,7 +77,10 @@
 
 <section class="card">
   <h2>What to back up</h2>
-  <% if (noRoot) { %><p class="notice">This user cannot act as root, so only files this user can read are included.</p><% } %>
+  <% if (shared) { %><p class="notice">This is shared hosting. Holdfast backs up your site folders and their databases with your own login.</p>
+  <% } else if (noRoot) { %><p class="notice">This user cannot act as root, so only files this user can read are included.</p><% } %>
+  <% if (oldInfo) { %><p class="notice">Press Refresh once, so that Holdfast can find your sites.</p><% } %>
+  <% if (systemTicked.length) { %><p class="notice">System folders are ticked: <%= systemTicked.join(', ') %>. On shared hosting, untick them, tick your site folders and their databases, then press Save.</p><% } %>
   <% if (unread) { %><p class="hint">Server information has not been read yet. Press Refresh to find folders and databases.</p><% } %>
   <form method="post" action="<%= base %>/selection">
   <% for (const [legend, name, items] of [['Folders', 'folder', what.folders], ['Docker volumes', 'volume', what.volumes], ['Databases', 'database', what.databases]]) { %>
@@ -101,6 +104,47 @@
     </div>
   </form>
 </section>
+
+<% if (noRoot || typedSites.length) { %>
+<section class="card">
+  <h2>Add a database by hand</h2>
+  <p class="hint">For a site whose login cannot be read from wp-config.php, or another kind of site. The login is tested before it is saved. One database per site folder.</p>
+  <% for (const site of typedSites) { %>
+  <form class="gap" method="post" action="<%= base %>/database/remove">
+    <p><strong><%= site.label %></strong> <span class="note"><%= site.db_name %><% if (site.folder) { %> in <%= site.folder %><% } %></span></p>
+    <input type="hidden" name="database" value="<%= site.database_id %>">
+    <button class="button button-secondary" type="submit">Remove</button>
+  </form>
+  <% } %>
+  <% if (!siteForm && (check.running || poll.state || older?.running)) { %>
+  <p class="hint">A database can be added when the running job is done.</p>
+  <% } else { %>
+  <form method="post" action="<%= base %>/database">
+    <div class="field">
+      <label for="site-folder">Site folder (optional)</label>
+      <input id="site-folder" name="folder" value="<%= siteForm?.folder %>" autocapitalize="none" spellcheck="false" maxlength="1000">
+    </div>
+    <div class="field">
+      <label for="site-database">Database name</label>
+      <input id="site-database" name="database" value="<%= siteForm?.database %>" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="64" required>
+    </div>
+    <div class="field">
+      <label for="site-host">Database host</label>
+      <input id="site-host" name="host" value="<%= siteForm?.host ?? 'localhost' %>" autocapitalize="none" spellcheck="false" maxlength="300">
+    </div>
+    <div class="field">
+      <label for="site-user">Database user</label>
+      <input id="site-user" name="username" value="<%= siteForm?.username %>" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="128" required>
+    </div>
+    <div class="field">
+      <label for="site-password">Database password</label>
+      <input id="site-password" name="password" type="password" autocomplete="new-password" maxlength="512">
+    </div>
+    <button class="button button-secondary" type="submit">Test and add database</button>
+  </form>
+  <% } %>
+</section>
+<% } %>
 
 <section class="card">
   <h2>Schedule</h2>
@@ -132,7 +176,7 @@
 <section class="card">
   <h2>Restores</h2>
   <% if (poll.restoring) { %>
-  <p class="notice" role="status"<% if (!loginForm) { %> data-poll="<%= base %>/state" data-state="<%= poll.state %>"<% } %>>Restore in progress: <span data-poll-text><%= poll.text %></span></p>
+  <p class="notice" role="status"<% if (!loginForm && !siteForm) { %> data-poll="<%= base %>/state" data-state="<%= poll.state %>"<% } %>>Restore in progress: <span data-poll-text><%= poll.text %></span></p>
   <% } %>
   <div class="table-wrap">
     <table class="backups" role="table">
@@ -143,7 +187,7 @@
         <tr role="row">
           <td role="cell" class="date"><time datetime="<%= at %>"><%= at.slice(0, 16).replace('T', ' ') %> UTC</time></td>
           <td role="cell" class="how" data-label="Backup"><%= row.backup_name %></td>
-          <td role="cell" class="place" data-label="Where"><%= row.mode === 'folder' ? row.target_folder : row.mode === 'smart' ? 'As it was' : 'Original place' %></td>
+          <td role="cell" class="place" data-label="Where"><%= row.mode === 'folder' ? row.target_folder : row.mode === 'smart' ? 'As it was' : row.target_folder ? `Moved to ${row.target_folder}` : 'Original place' %></td>
           <td role="cell" class="state"><span class="status <%= states[row.state].style %>"><%= states[row.state].label %></span></td>
           <td role="cell" class="detail"><%= row.error %><% if (row.problems) { %><ul><% for (const line of row.problems.split('\n')) { %><li><%= line %></li><% } %></ul><% } %><% if (row.notes) { %><details><summary>Notes</summary><ul><% for (const line of row.notes.split('\n')) { %><li><%= line %></li><% } %></ul></details><% } %><% if (row.safety_backup_id && row.state !== 'queued' && row.state !== 'running') { %><div class="actions"><a class="button button-secondary" href="<%= base %>/<%= row.safety_backup_id %>/restore">Undo</a></div><% } %></td>
         </tr>
@@ -157,7 +201,7 @@
 <section class="card">
   <h2>Backups</h2>
   <% if (poll.state && !poll.restoring) { %>
-  <p class="notice" role="status"<% if (!loginForm) { %> data-poll="<%= base %>/state" data-state="<%= poll.state %>"<% } %>><%= backups.some((row) => row.trigger === 'import' && row.state === 'running') ? 'Import' : 'Backup' %> in progress: <span data-poll-text><%= poll.text %></span></p>
+  <p class="notice" role="status"<% if (!loginForm && !siteForm) { %> data-poll="<%= base %>/state" data-state="<%= poll.state %>"<% } %>><%= backups.some((row) => row.trigger === 'import' && row.state === 'running') ? 'Import' : 'Backup' %> in progress: <span data-poll-text><%= poll.text %></span></p>
   <% } %>
   <% if (!backups.length) { %>
     <p>No backups yet.</p>

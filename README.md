@@ -118,6 +118,7 @@ A backup that was cut off starts again from zero: an archive is one stream, so i
 
 The top of the Backups page says whether a backup of what you saved would work.
 The check only reads. It uses one temporary folder in `/var/tmp` and removes it.
+When a login without root cannot write there, the folder is in the home folder, outside every website.
 It runs after you save, on "Check now", and when the page opens and the last result is older than a day.
 For each database it makes a test copy of the structure only, and throws it away.
 "Back up now" still works when there are problems. What is listed as missing is not in the backup.
@@ -166,12 +167,62 @@ You can pick another server under "Restore to server".
   Databases arrive there as `.sql` files. Nothing else changes.
 - "Back to the original place" replaces the files in the backup. Other files stay.
   Databases are replaced completely, so newer data in them is lost.
+  A database of a site on shared hosting is different: see below.
   Containers that use a chosen volume stop for a short time.
   The volume of a running or stopped database container is not overwritten:
   restore the database itself instead.
   A database can only go back into a container or server that already runs there.
 
 Make a fresh backup first. Restoring `/etc` onto a different machine can break its network or login.
+On shared hosting only sites are restored: see [Shared hosting](#shared-hosting-siteground).
+
+## Shared hosting (SiteGround)
+
+Holdfast also works with an account on shared hosting: SSH, but no root and no Docker.
+
+### Connect
+
+1. In SiteGround, open Site Tools, then Devs, then SSH Keys Manager. Create a key.
+2. Copy its private key, and note the host name, the user name and the passphrase you chose.
+3. In Holdfast, add a server with that host and user, port `18765`, "Private key" and the passphrase.
+
+For a server that was added before an update of Holdfast, press "Refresh" once.
+
+### What is backed up
+
+- The folder of each website, and its `wp-config.php` when that is one level higher.
+- The database of each WordPress site. Its login is read from `wp-config.php` each time.
+  The file is read as text and never run. The password is not saved.
+
+The sites and their databases are ticked to begin with. System folders are not.
+Use "Add a database by hand" for another kind of site, and when `wp-config.php` holds no plain password.
+A database user without the right to read a stored routine gets a dump without the routines.
+
+### Restore to the same place
+
+Files go back, and the database goes into the one named in `wp-config.php` after that.
+Only the tables in the backup are replaced. Other tables stay, and the result names them.
+Some MySQL servers let only their administrator make triggers and stored functions.
+When the backup holds some, the restore says so and changes nothing.
+
+### Move a site
+
+On the restore page, open "Move a site to another place". Pick the server, the site folder there
+and its database: the one in the `wp-config.php` that is there, or one that you type.
+Only the four `DB_` lines of `wp-config.php` are changed. The address of the site stays the same,
+so change it in WordPress, or point the domain to the new place.
+A database cannot always go to an older or another kind of database server. The result then says why.
+
+### Not covered
+
+Emails, DNS records, SSL certificates and cron jobs. Set these up in Site Tools.
+
+### Security check on shared hosting
+
+Other customers use the same server, so the server itself cannot be checked, only your sites.
+A site is offered when the name of its folder is a domain name. Only the website, HTTPS and deep
+website checks run. A site behind a CDN points to another address, so it needs the permission box.
+For a typed address on the same server, the port scan is left out.
 
 ## Undo a restore
 
@@ -229,6 +280,9 @@ It only looks. It changes, installs, restarts and deletes nothing on what it che
 - A server you added.
 - A site name found on such a server.
 - A web address that you type.
+
+On shared hosting only the sites can be checked:
+see [Security check on shared hosting](#security-check-on-shared-hosting).
 
 Only that exact host is checked, at one IP address that is fixed at the start.
 No subdomains, no IP ranges. A redirect to another host is reported, not followed.

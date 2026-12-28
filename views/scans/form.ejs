@@ -14,13 +14,20 @@
         <option value="">A web address (type it below)</option>
 <% for (const server of servers) { %>
         <optgroup label="<%= server.name %>">
+<% if (!server.shared) { %>
           <option value="<%= server.id %>"<% if (values.pick === `${server.id}`) { %> selected<% } %>>Server <%= server.name %> (<%= server.host %>)</option>
+<% } else if (!server.sites.length) { %>
+          <option disabled>No site with a domain name was found</option>
+<% } %>
 <% for (const site of server.sites) { const value = `${server.id}:${site}`; %>
           <option value="<%= value %>"<% if (values.pick === value) { %> selected<% } %>>Site <%= site %></option>
 <% } %>
         </optgroup>
 <% } %>
       </select>
+<% if (servers.some((server) => server.shared)) { %>
+      <p class="hint">On shared hosting other customers use the same server, so only your sites can be checked, with the website, HTTPS and deep website tools. A site behind a CDN needs the permission box below.</p>
+<% } %>
     </div>
     <div class="field">
       <label for="url">Web address</label>

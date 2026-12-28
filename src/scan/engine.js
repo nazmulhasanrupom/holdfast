@@ -6,6 +6,7 @@ import { connect } from '../ssh.js';
 import { ADAPTERS } from './adapters.js';
 import { changeSince } from './report.js';
 import { ScopeError, parseTarget, resolveTarget } from './scope.js';
+import { domainOf } from '../sites.js';
 import { score } from './score.js';
 
 const LIMITS = {
@@ -36,6 +37,12 @@ const SEVERITIES = ['critical', 'high', 'medium', 'low', 'info'];
 
 export const BUSY = 'A check of this target is already running.';
 export const NEEDS_PERMISSION = 'Tick the box to confirm that you own this site or have permission to test it.';
+export const SHARED_SERVER = 'Other customers use this server too. Pick one of your sites.';
+const SHARED_TOOLS = 'On shared hosting only the website and HTTPS checks run. Tick one of them.';
+// What looks at one website. The rest looks at the machine, which other customers use too.
+const SHARED_GROUPS = ['web', 'tls', 'zap'];
+const NOT_FOUND = 'That site was not found on this server.';
+export const isShared = (server) => Boolean(server?.info && JSON.parse(server.info).shared);
 export const SKIPPED_BUSY = 'The scheduled check was skipped: a check of this target was still running.';
 export const NO_SAVED_PERMISSION =
   'No permission to test this site is saved. Start a new check by hand and tick the box.';
@@ -162,10 +169,13 @@ export function createScans(context) {
     // The scheme is not known: the web checks find it out.
     const unknown = { scheme: null, port: null, url: null, server };
     if (!site) {
+      if (isShared(server)) throw new ScopeError(SHARED_SERVER);
       const ip = await resolveTarget(server.host, { allowPrivate: true, lookup });
       return { ...unknown, host: server.host, ip, needsPermission: false };
     }
     const { host } = parseTarget(site);
+    // Also for a saved target: on shared hosting only the folders of this account count.
+    if (isShared(server) && !sitesOf(server).includes(host)) throw new ScopeError(NOT_FOUND);
     const own = (await addressesOf(server.host)).map((a) => a.address);
     // One look, so what is compared is what is pinned.
     const found = await addressesOf(host);
@@ -177,12 +187,21 @@ export function createScans(context) {
     return { ...unknown, host, ip, needsPermission: !mine };
   }
 
-  /** The names found on a server that can be checked. */
+  /**
+   * The names found on a server that can be checked. On shared hosting they are the folder names of
+   * the sites: the web server's own settings may name the sites of other customers.
+   */
   function sitesOf(server) {
     const names = new Set();
-    for (const site of server.info ? (JSON.parse(server.info).sites ?? []) : []) {
+    const info = server.info ? JSON.parse(server.info) : {};
+    const found = info.shared
+      ? (info.siteFolders ?? []).map((site) => domainOf(site.root))
+      : (info.sites ?? []).map((site) => String(site.name));
+    for (const name of found) {
       try {
-        const { host } = parseTarget(String(site.name));
+        const { host } = parseTarget(name);
+        // A folder such as public_html or shop is no domain name.
+        if (info.shared && !/\.[a-z][a-z0-9-]*$/i.test(host)) continue;
         if (host !== '_' && host !== 'localhost') names.add(host);
       } catch {
         // Not a name that can be checked, such as a wildcard.
@@ -220,7 +239,7 @@ export function createScans(context) {
       const server = serverRow(serverId);
       if (!server) throw new ScopeError(NO_SERVER);
       name = parseTarget(site).host;
-      if (!sitesOf(server).includes(name)) throw new ScopeError('That site was not found on this server.');
+      if (!sitesOf(server).includes(name)) throw new ScopeError(NOT_FOUND);
     }
     const plan = await resolve({ serverId, site: name, url });
     if (plan.needsPermission && !attested) throw new ScopeError(NEEDS_PERMISSION);
@@ -253,6 +272,14 @@ export function createScans(context) {
     return Number(lastInsertRowid);
   }
 
+  /** True when this address is the one of an added server that other customers use too. */
+  async function onSharedHosting(ip) {
+    for (const server of db.prepare('SELECT host, info FROM servers WHERE info IS NOT NULL').all()) {
+      if (isShared(server) && (await addressesOf(server.host)).some((a) => a.address === ip)) return true;
+    }
+    return false;
+  }
+
   /** What one run of a stored target may reach, with the permission rule checked again. */
   async function authorize(target) {
     const options = JSON.parse(target.options);
@@ -269,11 +296,15 @@ export function createScans(context) {
       site: options.site,
       sshPort: server?.port ?? null,
       name: target.name,
+      // For a typed address: the port scan is left out there.
+      sharedIp: !server && (await onSharedHosting(plan.ip)),
     };
-    const tools = adapters.filter((a) => options.groups.includes(a.group) && a.applies(full));
-    if (!tools.length) throw new ScopeError(NO_TOOL);
+    const shared = isShared(server);
+    const groups = shared ? options.groups.filter((id) => SHARED_GROUPS.includes(id)) : options.groups;
+    const tools = adapters.filter((a) => groups.includes(a.group) && a.applies(full));
+    if (!tools.length) throw new ScopeError(shared ? SHARED_TOOLS : NO_TOOL);
     const { host, ip, scheme, port } = plan;
-    return { target: full, tools, rate, scope: { host, ip, scheme, port, groups: options.groups, rate } };
+    return { target: full, tools, rate, scope: { host, ip, scheme, port, groups, rate } };
   }
 
   /** The last two finished checks stay, however many failed after them: the next one is compared with them. */

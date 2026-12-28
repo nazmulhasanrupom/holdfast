@@ -42,6 +42,7 @@ const NOTES = {
 
 const NO_HTTPS = 'No HTTPS on this host.';
 const NO_SITE = 'No website answered on this host.';
+const SHARED_PORTS = 'This address is shared hosting that other customers use too, so its ports are not scanned.';
 
 /** A message that is safe to show. */
 const failed = (message) => Object.assign(new Error(message), { expose: true });
@@ -118,6 +119,7 @@ export const nmapAdapter = {
   applies: () => true,
   limitMs: NMAP_MS + 30_000,
   async run({ target, rate, signal, onFinding, scanner }) {
+    if (target.sharedIp) return { skipped: SHARED_PORTS };
     if (!(await scanner?.available())) return { skipped: NO_SCANNER };
     const result = await scanner.runTool({ tool: 'nmap', target, rate, signal, limitMs: NMAP_MS });
     const { findings, ports, broken } = parseNmap(result.output, { host: target.host });

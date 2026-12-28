@@ -1,6 +1,7 @@
 // The remote half of a backup: one POSIX sh script. It writes a tar.gz to stdout.
 // Every value goes through shellQuote. Problems are reported on stderr behind a random marker.
 import { randomBytes } from 'node:crypto';
+import { SITE_NAME, cleanSite, siteShell } from './sites.js';
 import { shellQuote } from './ssh.js';
 
 const CONTAINER = /^[A-Za-z0-9][A-Za-z0-9_.-]*$/;
@@ -152,8 +153,18 @@ no_volume() {
   all=$(docker volume ls -q 2>/dev/null) || return 1
   ! printf '%s\n' "$all" | grep -Fxq -- "$1"
 }
-T=$(mktemp -d /var/tmp/server-manager.XXXXXXXX) || exit 91
-cleanup() { case $T in /var/tmp/server-manager.?*) rm -rf -- "$T" ;; esac; }
+T=$(mktemp -d /var/tmp/server-manager.XXXXXXXX) || T=''
+TH=/var/tmp
+# A login without root may not write there: then a folder in its home, outside every web root.
+if [ -z "$T" ] && [ "$(id -u)" != 0 ] && [ -n "$HOME" ]; then
+  h=$(cd -P "$HOME" 2>/dev/null && pwd -P)
+  case $h/ in
+    /|//|*/public_html/*|*/htdocs/*) ;;
+    *) T=$(mktemp -d "$h/.server-manager.XXXXXXXX") && TH=$h ;;
+  esac
+fi
+[ -n "$T" ] || exit 91
+cleanup() { case $T in /var/tmp/server-manager.?*|"$TH"/.server-manager.?*) rm -rf -- "$T" ;; esac; }
 trap cleanup EXIT
 trap 'exit 129' HUP
 trap 'exit 130' INT
@@ -454,7 +465,7 @@ exit 0
 export function backupScript(
   { folders = [], volumes = [], databases = [] },
   marker,
-  { manifest = { format: 1, app: 'server-manager' }, safety = false, logins = false } = {},
+  { manifest = { format: 1, app: 'server-manager' }, safety = false, logins = false, sites = {} } = {},
 ) {
   const lines = [
     `M=${shellQuote(marker)}`,
@@ -464,6 +475,7 @@ export function backupScript(
     `CONTAINER_FACTS=${shellQuote(CONTAINER_FACTS)}`,
     HEAD,
     LOGIN_SH,
+    ...siteLines(databases),
     // loginData must then be sent on stdin.
     ...(logins ? ['read_logins', 'exec </dev/null'] : []),
     "MORE=''",
@@ -471,7 +483,7 @@ export function backupScript(
     `printf '%s' ${shellQuote(JSON.stringify(manifest))} >"$T/server-manager/manifest.json"`,
   ];
   databases.forEach((id, i) => {
-    const call = dumpCall(id);
+    const call = dumpCall(id, sites);
     if (call) lines.push(`${call}; name=${shellQuote(id)}; item d ${i}`);
   });
   folders.forEach((path, i) => lines.push(`folder ${shellQuote(path)}; item f ${i}`));
@@ -481,11 +493,24 @@ export function backupScript(
   return lines.join('\n');
 }
 
-/** The shell call that dumps one database, or null for an id that is not one. */
-function dumpCall(id) {
+const isSite = (id) => String(id).split(':')[1] === 'site';
+
+/** The functions for site databases, only in a script that needs them. */
+const siteLines = (databases) => (databases.some(isSite) ? [siteShell(shellQuote)] : []);
+
+/**
+ * The shell call that dumps one database, or null for an id that is not one. sites holds
+ * {folder, database} for each site database (see sites.js).
+ */
+function dumpCall(id, sites = {}) {
   const [kind, where, ...rest] = String(id).split(':');
   const container = rest.join(':');
   if (!['mysql', 'postgres'].includes(kind)) return null;
+  if (where === 'site') {
+    if (kind !== 'mysql' || !SITE_NAME.test(container)) return null;
+    const site = cleanSite(sites[id]);
+    return `mysql_site ${shellQuote(container)} ${shellQuote(site?.folder ?? '')} ${shellQuote(site?.database ?? '')}`;
+  }
   if (where === 'host' && !rest.length) return `${kind}_host`;
   return where === 'docker' && CONTAINER.test(container) ? `${kind}_docker ${shellQuote(container)}` : null;
 }
@@ -494,8 +519,8 @@ function dumpCall(id) {
  * Tries the logins of one database with a dump of the structure only, thrown away. With a
  * saved login, loginData must be sent on stdin. Returns null for an id that is not a database.
  */
-export function testScript(id, marker, { login = false } = {}) {
-  const call = dumpCall(id);
+export function testScript(id, marker, { login = false, site = null } = {}) {
+  const call = dumpCall(id, { [id]: site });
   if (!call) return null;
   const mysql = id.startsWith('mysql:');
   return [
@@ -505,6 +530,7 @@ export function testScript(id, marker, { login = false } = {}) {
     `POSTGRES_INNER=${shellQuote(POSTGRES_INNER)}`,
     HEAD,
     LOGIN_SH,
+    ...siteLines([id]),
     ...(login ? ['read_logins'] : []),
     'exec </dev/null',
     `MORE=${mysql ? '--no-data' : '--schema-only'}`,
@@ -512,7 +538,7 @@ export function testScript(id, marker, { login = false } = {}) {
     'reset',
     call,
     // A MySQL user that may not read everything still dumps what it sees. It does not see "mysql".
-    ...(mysql ? [`[ "$rc" != 0 ] || grep -q '^-- Current Database: .mysql.' "$OUT" || printf '%s limited\\n' "$M" >&2`] : []),
+    ...(mysql && !isSite(id) ? [`[ "$rc" != 0 ] || grep -q '^-- Current Database: .mysql.' "$OUT" || printf '%s limited\\n' "$M" >&2`] : []),
     `printf '%s tested %s %s\\n' "$M" "$rc" "$used" >&2`,
   ].join('\n');
 }
@@ -548,7 +574,8 @@ dumpsize() {
   [ -z "$out" ] || say "dump $out"
 }
 for c in tar gzip; do command -v "$c" >/dev/null 2>&1 || say "tool $c"; done
-say "free $(df -Pk /var/tmp 2>/dev/null | awk 'NR == 2 { print $4 }')"
+[ "$TH" = /var/tmp ] || say 'temp home'
+say "free $(df -Pk "$T" 2>/dev/null | awk 'NR == 2 { print $4 }')"
 `;
 
 const DOCKER = String.raw`
@@ -569,6 +596,8 @@ export function preflightScript({ folders = [], volumes = [], databases = [] }, 
     const [kind, where, ...rest] = id.split(':');
     const box = shellQuote(rest.join(':'));
     lines.push(`say 'item d ${i}'`);
+    // The files of a site database cannot be measured without root.
+    if (where === 'site') return;
     if (where === 'docker') {
       const files = kind === 'mysql' ? '/var/lib/mysql' : '"${PGDATA:-/var/lib/postgresql/data}"';
       lines.push(

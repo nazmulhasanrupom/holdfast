@@ -1,6 +1,7 @@
 // What "Put everything back as it was" does. Pure: the manifest, the contents and the live facts go
 // in, a list of steps with a plain sentence each comes out. The manifest is untrusted input.
 import path from 'node:path';
+import { manifestSites } from './restore-sites.js';
 
 const NAME = /^[A-Za-z0-9_.][A-Za-z0-9_.-]*$/;
 const DATABASE_IMAGE = /mysql|mariadb|percona|postgres|postgis|timescale|pgvector/;
@@ -22,8 +23,42 @@ function composeProject(project, containers) {
   return { project, workingDir: path.posix.resolve(workingDir), files, containers };
 }
 
+/**
+ * The plan on shared hosting: only the files and databases of the sites. Nothing there needs root
+ * or Docker, and the rest of the machine belongs to the host.
+ */
+function sharedPlan(manifest, { folders = [], volumes = [], databases = [] }, live) {
+  const sites = manifestSites(manifest);
+  const roots = sites.flatMap((s) => (s.folder ? [s.folder] : []));
+  const own = (at) => roots.some((root) => under(at, root) || at === `${path.posix.dirname(root)}/wp-config.php`);
+  const placed = folders.filter((f) => own(f.name) || own(f.path));
+  const siteDatabases = databases.filter((id) => id.startsWith('mysql:site:'));
+  const rest = [
+    ...folders.filter((f) => !placed.includes(f)).map((f) => f.name),
+    ...volumes.map((v) => v.name),
+    ...databases.filter((id) => !siteDatabases.includes(id)),
+  ];
+  const steps = [];
+  if (placed.length) {
+    steps.push({ kind: 'folders', text: `Put back the files of ${names(placed)} to the original place.`, folders: placed });
+  }
+  for (const id of siteDatabases) steps.push({ kind: 'database', text: siteStep(sites, id), id });
+  const notes = rest.length ? [`Not put back on shared hosting, because it is not part of a site: ${rest.join(', ')}`] : [];
+  const was = manifest?.server?.machineId;
+  const sameMachine = was && live?.machineId ? was === live.machineId : null;
+  return { sameMachine, checked: Boolean(live), warnings: [], notes, problems: [], steps };
+}
+
+function siteStep(sites, id) {
+  const name = id.slice('mysql:site:'.length);
+  const typed = sites.find((s) => s.name === name)?.database;
+  const where = typed ? `the database ${typed} with its saved login` : 'the database named in its wp-config.php';
+  return `Put the database of the site ${name} into ${where}. Tables that are not in the backup stay.`;
+}
+
 /** side: the folder that takes /etc on another machine. live is null when the server was not checked. */
-export function planRestore(manifest, contents, live = null, { side = '/var/restore-<time>' } = {}) {
+export function planRestore(manifest, contents, live = null, { side = '/var/restore-<time>', shared = false } = {}) {
+  if (shared) return sharedPlan(manifest, contents, live);
   const was = manifest?.server?.machineId;
   const sameMachine = was && live?.machineId ? was === live.machineId : null;
   const { folders = [], volumes = [], databases = [] } = contents;
@@ -128,7 +163,9 @@ export function planRestore(manifest, contents, live = null, { side = '/var/rest
     const [kind, where, ...rest] = id.split(':');
     const container = rest.join(':');
     const engine = kind === 'mysql' ? 'MySQL' : 'PostgreSQL';
-    if (where === 'host') {
+    if (where === 'site') {
+      step('database', siteStep(manifestSites(manifest), id), { id });
+    } else if (where === 'host') {
       step('database', `Restore ${engine} on the server.`, { id });
     } else if (noDocker) {
       missingDocker.push(container);

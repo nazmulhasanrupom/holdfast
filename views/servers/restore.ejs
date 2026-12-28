@@ -74,6 +74,7 @@
   </ul>
   <% } %>
   <p class="hint">Files in the backup replace the files on the server. Databases are replaced completely. Containers that use a volume stop for a short time. Make a fresh backup first.</p>
+  <% if (sources.length) { %><p class="hint">Of a site database, only the tables that are in the backup are replaced. Other tables stay.</p><% } %>
   <% const blocked = check?.running ? 'Wait for the check.' : check?.error ? `Not possible until the check works: ${check.error}` : null; %>
   <form method="post" action="<%= action %>">
     <input type="hidden" name="mode" value="smart">
@@ -95,7 +96,7 @@
 </section>
 
 <section class="card">
-<details<% if (error && !smart) { %> open<% } %>>
+<details<% if (error && !smart && !move.source) { %> open<% } %>>
   <summary>Choose the items yourself</summary>
   <form method="post" action="<%= action %>">
     <% if (guessed) { %><p class="notice">This backup is older and did not record what it holds. The list shows what is selected now. Anything not in the backup is reported.</p><% } %>
@@ -124,6 +125,7 @@
       <ul>
         <li>Files in the backup replace the files on the server. Other files stay.</li>
         <li>Databases are replaced completely. Newer data in them is lost.</li>
+        <% if (sources.length) { %><li>Of a site database, only the tables that are in the backup are replaced. Other tables stay.</li><% } %>
         <li>Containers that use a chosen volume stop for a short time.</li>
         <li>Restoring /etc onto a different machine can break its network or its login.</li>
       </ul>
@@ -144,4 +146,75 @@
   </form>
 </details>
 </section>
+<% if (sources.length) { %>
+<% const moved = Boolean(move.source || move.confirm); %>
+<section class="card">
+<details<% if (error && moved) { %> open<% } %>>
+  <summary>Move a site to another place</summary>
+  <p>The files and the database of one site go into another site folder, on <strong><%= to.name %></strong>. To move to another server, choose it above under "Restore to server".</p>
+  <ul>
+    <li>The address of the site does not change. Point the domain to the new place, or change the address inside WordPress by hand.</li>
+    <li>Files in the target folder that are not in the backup stay.</li>
+    <li>Tables in the target database that are not in the backup stay, also those of another site with another table prefix.</li>
+    <li>In wp-config.php, only the database name, user, password and host change.</li>
+  </ul>
+  <form method="post" action="<%= action %>">
+    <input type="hidden" name="mode" value="move">
+    <input type="hidden" name="to" value="<%= to.id %>">
+    <fieldset class="checks">
+      <legend>From the backup of <%= server.name %></legend>
+      <% sources.forEach((site, i) => { %>
+      <label><input type="radio" name="source" value="<%= site.name %>"<% if (move.source ? move.source === site.name : i === 0) { %> checked<% } %>><%= site.name %>: <%= site.at && site.database ? 'files and database' : site.at ? 'files only' : 'database only' %><% if (site.folder) { %>, from <%= site.folder %><% } %></label>
+      <% }) %>
+    </fieldset>
+    <fieldset class="checks">
+      <legend>To a site folder on <%= to.name %></legend>
+      <% for (const site of targets) { %>
+      <label><input type="radio" name="site" value="<%= site.root %>"<% if (move.site === site.root) { %> checked<% } %>><%= site.root %></label>
+      <% } %>
+      <label><input type="radio" name="site" value=""<% if (!move.site) { %> checked<% } %>>Another folder, typed below</label>
+    </fieldset>
+    <div class="field">
+      <label for="move-folder">Other folder</label>
+      <input id="move-folder" name="folder" value="<%= move.folder %>" autocapitalize="none" spellcheck="false">
+      <p class="hint">It must exist already, and this login must be able to write into it.</p>
+    </div>
+    <fieldset class="checks">
+      <legend>Into which database</legend>
+      <label><input type="radio" name="login" value="config"<% if (move.login !== 'typed') { %> checked<% } %>>The one in wp-config.php of the target folder</label>
+      <label><input type="radio" name="login" value="typed"<% if (move.login === 'typed') { %> checked<% } %>>The one typed below</label>
+    </fieldset>
+    <div class="field">
+      <label for="move-database">Database name</label>
+      <input id="move-database" name="database" value="<%= move.database %>" autocomplete="off" autocapitalize="none" spellcheck="false">
+    </div>
+    <div class="field">
+      <label for="move-host">Host</label>
+      <input id="move-host" name="host" value="<%= move.host %>" placeholder="localhost" autocomplete="off" autocapitalize="none" spellcheck="false">
+    </div>
+    <div class="field">
+      <label for="move-username">User</label>
+      <input id="move-username" name="username" value="<%= move.username %>" autocomplete="off" autocapitalize="none" spellcheck="false">
+    </div>
+    <div class="field">
+      <label for="move-password">Password</label>
+      <input id="move-password" name="password" type="password" autocomplete="new-password">
+      <p class="hint">It is tested first, written into wp-config.php of the target, and not saved in Holdfast.</p>
+    </div>
+    <div class="field">
+      <label for="move-confirm">Type the server name, <%= to.name %></label>
+      <input id="move-confirm" name="confirm" value="<%= move.confirm %>" autocomplete="off" autocapitalize="none" spellcheck="false">
+    </div>
+    <div class="field">
+      <label class="choice"><input type="checkbox" name="safety"<% if (form.safety || !moved) { %> checked<% } %>>Make a safety backup first</label>
+      <p class="hint">Of the target folder and the target database, so you can undo the move.</p>
+    </div>
+    <div class="actions">
+      <button class="button button-primary" type="submit">Move the site</button>
+      <a class="button button-secondary" href="<%= base %>">Cancel</a>
+    </div>
+  </form>
+</details>
+</section>
+<% } %>
 <%- include('../partials/foot') %>
