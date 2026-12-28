@@ -10,6 +10,22 @@
 <% const before = new Date(undoOf.created_at).toISOString(); %>
 <p class="notice">This puts back what was there before the restore of <time datetime="<%= before %>"><%= before.slice(0, 16).replace('T', ' ') %> UTC</time>. Files that the restore added stay.</p>
 <% } %>
+<% const stamp = (time) => new Date(time).toISOString().slice(0, 16).replace('T', ' ') + ' UTC'; %>
+<% if (unit.orphan) { %><p class="notice notice-error">This is a part of a deleted backup. It holds only what was missing there, not everything.</p><% } %>
+<% if (partOfAnother) { %><p class="notice notice-error">This is a part of another backup. It holds only what was missing there. Restore that backup too.</p><% } %>
+<% if (unit.others.length) { %>
+<div class="notice">
+  <% if (unit.first) { %>
+  <p>This is a part of the backup of <%= stamp(unit.first.created_at) %>. To get everything back, restore <%= unit.others.length > 1 ? 'the others' : 'the other one' %> too:</p>
+  <% } else { %>
+  <p>This backup has <%= unit.others.length > 1 ? 'other parts. To get everything back, restore all of them' : 'another part. To get everything back, restore both' %>:</p>
+  <% } %>
+  <ul>
+    <% for (const other of unit.others) { %><li><a href="<%= base %>/<%= other.id %>/restore">Backup of <%= stamp(other.createdAt) %></a> holds <%= other.holds %></li><% } %>
+  </ul>
+  <% if (!unit.whole) { %><p>Even together they may not hold everything. See "Details" in the list of backups.</p><% } %>
+</div>
+<% } %>
 <section class="card">
   <h2>Put everything back as it was</h2>
   <dl class="facts gap">

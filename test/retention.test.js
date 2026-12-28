@@ -5,7 +5,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { after, before, describe, test } from 'node:test';
 import { migrations, openDb } from '../src/db.js';
-import { pickExpired, pickSafety, retentionOf } from '../src/retention.js';
+import { pickExpired, pickSafety, pickUnits, retentionOf } from '../src/retention.js';
 import { startApp } from './fixtures/app.js';
 
 /** Rows from short words, oldest first: "d p f" with an optional trigger, "d:import". */
@@ -208,6 +208,35 @@ describe('deleting old backups', () => {
     assert.deepEqual(ids(id), made.slice(2));
   });
 
+  test('a unit goes whole, and the first backup never before its parts', async () => {
+    const id = web.addServer({ name: 'parts' });
+    await web.connectDrive(id);
+    const file = (name) => web.fake.addFile({ id: name, name: 'a.tar.gz' });
+    const root = add(id, { state: 'partial', driveFileId: file('root') });
+    const part = add(id, { driveFileId: file('part') });
+    web.db.prepare('UPDATE backups SET selection = ?, contents = ? WHERE id = ?').run(ASKED, FOLDER, root);
+    web.db.prepare('UPDATE backups SET part = 1, parent_id = ?, contents = ? WHERE id = ?').run(root, DATABASE, part);
+    const last = add(id, { driveFileId: file('last') });
+    await keep(id, '1');
+
+    web.fake.faults.push({ match: 'DELETE /drive/v3/files/part', status: 403, reason: 'forbidden', times: 9 });
+    const { warn } = console;
+    console.warn = () => {};
+    try {
+      await retention().afterBackup(id);
+    } finally {
+      console.warn = warn;
+    }
+    assert.deepEqual(ids(id), [root, part, last]);
+    assert.ok(web.fake.files.has('root'));
+    assert.ok(!retention().deleting(root));
+
+    web.fake.faults.length = 0;
+    await retention().afterBackup(id);
+    assert.deepEqual(ids(id), [last]);
+    assert.ok(!web.fake.files.has('root') && !web.fake.files.has('part'));
+  });
+
   test('nothing is deleted while a restore uses the server or its backups', async () => {
     const id = web.addServer({ name: 'busy' });
     const target = web.addServer({ name: 'target' });
@@ -226,4 +255,69 @@ describe('deleting old backups', () => {
     await retention().afterBackup(id);
     assert.deepEqual(ids(id), [made[1]]);
   });
+});
+
+const ASKED = JSON.stringify({ folders: ['/srv'], volumes: [], databases: ['mysql:host'] });
+const FOLDER = JSON.stringify({ folders: [{ name: '/srv', path: '/srv' }], volumes: [], databases: [] });
+const DATABASE = JSON.stringify({ folders: [], volumes: [], databases: ['mysql:host'] });
+
+/**
+ * Rows with parts, oldest first: "d" done, "p" partly done, "f" failed. "R" is a first backup
+ * without its database, "+2" a done part of row 2, "f+2" a failed, "r+2" a running and "p+2" a
+ * partly done one, "+x" an orphan part.
+ */
+const units = (words) =>
+  words.split(' ').map((word, i) => {
+    const part = /^([frp])?\+(\d+|x)$/.exec(word);
+    const state = { d: 'done', p: 'partial', f: 'failed', R: 'partial', r: 'running' }[part ? (part[1] ?? 'd') : word];
+    const root = word === 'R';
+    return {
+      id: i + 1,
+      trigger: 'manual',
+      state,
+      part: part ? 1 : 0,
+      parent_id: part && part[2] !== 'x' ? Number(part[2]) : null,
+      selection: root ? ASKED : null,
+      contents: root ? FOLDER : part && (state === 'done' || state === 'partial') ? DATABASE : null,
+      problems: root ? 'Database dump failed (MySQL on the server): no' : null,
+    };
+  });
+const gone = (words, keep, used) => pickExpired(units(words), keep, used).sort((a, b) => a - b);
+
+test('a first backup and its parts are one unit', () => {
+  // A whole unit counts as one done backup, and goes with all its parts.
+  assert.deepEqual(gone('d R +2', 1), [1]);
+  assert.deepEqual(gone('R +1 d', 1), [1, 2]);
+  assert.deepEqual(gone('R f+1 +1 d', 1), [1, 2, 3]);
+  assert.deepEqual(gone('R +1 d', 2), []);
+  assert.deepEqual(pickUnits(units('R +1 +1 d'), 1), [[3, 2, 1]]);
+  // A part is no backup of its own: it never pushes a full one out.
+  assert.deepEqual(gone('d d R +3', 2), [1]);
+  assert.deepEqual(gone('d +x', 1), []);
+  assert.deepEqual(gone('d +x +x +x', 2), []);
+  assert.deepEqual(gone('d R f+2 f+2', 1), []);
+  assert.deepEqual(gone('d R p+2', 1), [1]);
+  // The newest whole one stays, whatever the number says.
+  for (const keep of [0, -3, Number.NaN]) assert.ok(!gone('d R +2', keep).includes(2));
+});
+
+test('a unit that is not whole goes like a partly done backup, and whole', () => {
+  assert.deepEqual(gone('R f+1 d', 1), [1, 2]);
+  assert.deepEqual(gone('R p+1 d', 2), []);
+  // Its part is newer than the oldest kept one: all of it stays.
+  assert.deepEqual(gone('R d +1', 1), [1, 3]);
+  const other = units('R d +1');
+  other[0].problems += '\nSome files could not be read.';
+  assert.deepEqual(pickExpired(other, 1), []);
+  // An orphan part goes only when enough whole ones are newer.
+  assert.deepEqual(gone('+x d', 1), [1]);
+  assert.deepEqual(gone('d +x', 1), []);
+});
+
+test('a unit with a running job or one in use is never picked', () => {
+  assert.deepEqual(gone('R r+1 d d', 1), [3]);
+  assert.deepEqual(gone('R +1 d', 1, new Set([2])), []);
+  assert.deepEqual(gone('R +1 d', 1, new Set([1])), []);
+  // Failed parts are only lines in the list, trimmed with the others; a busy unit is left alone.
+  assert.deepEqual(gone(`R ${'f+1 '.repeat(52)}d`, 5), [2, 3]);
 });

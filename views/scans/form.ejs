@@ -1,0 +1,53 @@
+<%- include('../partials/head') %>
+<div class="page-header">
+  <h1>New security check</h1>
+</div>
+
+<section class="card">
+<% if (error) { %>
+  <p class="notice notice-error" role="alert"><%= error %></p>
+<% } %>
+  <form method="post" action="/checks">
+    <div class="field">
+      <label for="pick">What to check</label>
+      <select id="pick" name="pick">
+        <option value="">A web address (type it below)</option>
+<% for (const server of servers) { %>
+        <optgroup label="<%= server.name %>">
+          <option value="<%= server.id %>"<% if (values.pick === `${server.id}`) { %> selected<% } %>>Server <%= server.name %> (<%= server.host %>)</option>
+<% for (const site of server.sites) { const value = `${server.id}:${site}`; %>
+          <option value="<%= value %>"<% if (values.pick === value) { %> selected<% } %>>Site <%= site %></option>
+<% } %>
+        </optgroup>
+<% } %>
+      </select>
+    </div>
+    <div class="field">
+      <label for="url">Web address</label>
+      <input id="url" name="url" type="text" inputmode="url" autocapitalize="off" spellcheck="false" maxlength="2000" placeholder="https://example.com" value="<%= values.url %>">
+      <p class="hint">Only when no server or site is picked above. Only this exact host is checked.</p>
+    </div>
+    <fieldset class="checks">
+      <legend>Tools</legend>
+<% for (const group of groups) { %>
+      <label><input type="checkbox" name="groups" value="<%= group.id %>"<% if (values.groups.includes(group.id)) { %> checked<% } %>><%= group.label %> <span class="note"><%= group.tools.join(', ') %></span></label>
+<% } %>
+    </fieldset>
+    <fieldset>
+      <legend>Speed</legend>
+      <label class="choice"><input type="radio" name="rate" value="gentle"<% if (values.rate !== 'normal') { %> checked<% } %>>Gentle (<%= rates.gentle %> requests a second)</label>
+      <label class="choice"><input type="radio" name="rate" value="normal"<% if (values.rate === 'normal') { %> checked<% } %>>Normal (<%= rates.normal %> requests a second)</label>
+    </fieldset>
+    <fieldset class="checks">
+      <legend>Permission</legend>
+      <label><input type="checkbox" name="attested" value="yes"<% if (values.attested) { %> checked<% } %>>I own this site or have written permission to test it.</label>
+      <p class="hint">Needed for a typed address, and for a site name that does not point to the server.</p>
+    </fieldset>
+    <p class="notice">Checking a system without permission can be against the law. Holdfast only reads; it changes nothing on the target.</p>
+    <div class="actions">
+      <button class="button button-primary" type="submit">Start check</button>
+      <a class="button button-secondary" href="/checks">Cancel</a>
+    </div>
+  </form>
+</section>
+<%- include('../partials/foot') %>

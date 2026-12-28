@@ -134,6 +134,8 @@ function buildManifest(meta) {
     containers,
     users,
     ...(head.safety === true && { safety: true }),
+    // A part that Retry made: it holds only what the named backup does not.
+    ...(typeof head.partOf === 'string' && UUID.test(head.partOf) && { partOf: head.partOf }),
   };
 }
 

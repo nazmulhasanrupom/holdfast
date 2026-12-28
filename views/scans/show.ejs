@@ -1,0 +1,124 @@
+<%- include('../partials/head') %>
+<div class="page-header">
+  <div>
+    <h1><%= target.name %></h1>
+    <span class="mono"><%= scope.host %><% if (scope.ip !== scope.host) { %> (<%= scope.ip %>)<% } %></span>
+    <span class="status <%= state.style %>"><%= state.label %></span>
+  </div>
+  <div class="actions">
+<% if (active) { %>
+    <form method="post" action="/checks/scans/<%= scan.id %>/cancel">
+      <button class="button button-danger" type="submit">Cancel check</button>
+    </form>
+<% } else { %>
+    <form method="post" action="/checks/targets/<%= target.id %>/start">
+      <button class="button button-primary" type="submit">Check again</button>
+    </form>
+    <form method="post" action="/checks/scans/<%= scan.id %>/delete" data-confirm="Delete this check and its findings?">
+      <button class="button button-secondary" type="submit">Delete check</button>
+    </form>
+<% } %>
+    <form method="post" action="/checks/targets/<%= target.id %>/delete" data-confirm="Delete <%= target.name %> with all its checks and findings? The site or server itself is not changed.">
+      <button class="button button-danger" type="submit">Delete target</button>
+    </form>
+  </div>
+</div>
+
+<% if (active) { %>
+<p class="notice" role="status" data-poll="/checks/scans/<%= scan.id %>/state" data-state="<%= poll.state %>"><span data-poll-text><%= poll.text %></span></p>
+<% } %>
+<% if (scan.error) { %>
+<p class="notice notice-error" role="alert"><%= scan.error %></p>
+<% } %>
+
+<% if (counts) { %>
+<section class="card">
+  <h2>Score</h2>
+  <div class="score">
+    <p class="grade grade-<%= scan.score_grade %>" aria-label="Grade <%= scan.score_grade %>"><%= scan.score_grade %></p>
+    <div>
+      <p class="mono"><%= scan.score_number %> of 100<% if (elapsed) { %>, checked in <%= elapsed %><% } %></p>
+      <ul class="counts mono">
+<% for (const [severity, label] of severities) { %>
+        <li><%= label %>: <%= counts[severity] %></li>
+<% } %>
+      </ul>
+    </div>
+  </div>
+<% if (scan.state === 'partial') { %>
+  <p class="notice notice-error">Not every tool finished, so the grade may be better than it should be.</p>
+<% } %>
+<% if (next) { %>
+  <h3>To reach grade <%= next.grade %>, fix</h3>
+  <ul>
+<% for (const finding of next.findings) { %>
+    <li><%= finding.title %></li>
+<% } %>
+  </ul>
+<% } %>
+</section>
+<% } %>
+
+<section class="card">
+  <h2>Tools</h2>
+  <div class="table-wrap">
+    <table>
+      <thead><tr><th>Tool</th><th>State</th><th>Result</th></tr></thead>
+      <tbody>
+<% for (const tool of tools) { %>
+        <tr>
+          <td><%= tool.label %></td>
+          <td><span class="status <%= tool.status.style %>"><%= tool.status.label %></span></td>
+          <td class="detail"><%= tool.error ?? tool.summary %></td>
+        </tr>
+<% } %>
+      </tbody>
+    </table>
+  </div>
+</section>
+
+<% if (!active && !groups.length && (scan.state === 'done' || scan.state === 'partial')) { %>
+<p class="notice">Nothing was found by the tools that ran.</p>
+<% } %>
+<% for (const group of groups) { %>
+<section class="card findings">
+  <h2><%= group.label %> (<%= group.findings.length %>)</h2>
+<% for (const finding of group.findings) { %>
+  <details>
+    <summary><%= finding.title %></summary>
+<% if (finding.where_at) { %>
+    <p class="mono where"><%= finding.where_at %></p>
+<% } %>
+<% if (finding.why) { %>
+    <h3>Why it matters</h3>
+    <p><%= finding.why %></p>
+<% } %>
+<% if (finding.fix) { %>
+    <h3>How to fix it</h3>
+    <pre><%= finding.fix %></pre>
+<% } %>
+<% if (finding.cve) { %>
+    <p class="mono"><%= finding.cve %></p>
+<% } %>
+<% if (finding.evidence) { %>
+    <h3>Evidence</h3>
+    <pre><%= finding.evidence %></pre>
+<% } %>
+  </details>
+<% } %>
+</section>
+<% } %>
+
+<% if (history.length > 1) { %>
+<section class="card">
+  <details>
+    <summary>All checks of this target (<%= history.length %>)</summary>
+    <ul class="mono">
+<% for (const past of history) { %>
+      <li><a href="/checks/scans/<%= past.id %>"<% if (past.id === scan.id) { %> aria-current="page"<% } %>><% if (past.finished_at) { %><time datetime="<%= new Date(past.finished_at).toISOString() %>"><%= new Date(past.finished_at).toISOString().slice(0, 16).replace('T', ' ') %> UTC</time><% } else { %>Now<% } %></a>: <%= states[past.state].label %><% if (past.score_grade) { %>, grade <%= past.score_grade %> (<%= past.score_number %>)<% } %></li>
+<% } %>
+    </ul>
+  </details>
+</section>
+<% } %>
+<%- include('../partials/foot') %>

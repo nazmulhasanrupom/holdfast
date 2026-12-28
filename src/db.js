@@ -237,6 +237,74 @@ export const migrations = [
      error TEXT,
      created_at INTEGER NOT NULL
    );`,
+  // Security check: what is checked, each run, its tools and what they found (evidence encrypted).
+  `CREATE TABLE scan_targets (
+     id INTEGER PRIMARY KEY AUTOINCREMENT,
+     server_id INTEGER REFERENCES servers(id) ON DELETE CASCADE,
+     url TEXT,
+     host TEXT NOT NULL,
+     name TEXT NOT NULL,
+     options TEXT NOT NULL,
+     attested_by TEXT,
+     attested_at INTEGER,
+     schedule TEXT,
+     created_at INTEGER NOT NULL
+   );
+   CREATE TABLE scans (
+     id INTEGER PRIMARY KEY AUTOINCREMENT,
+     target_id INTEGER NOT NULL REFERENCES scan_targets(id) ON DELETE CASCADE,
+     state TEXT NOT NULL CHECK (state IN ('queued', 'running', 'done', 'partial', 'failed', 'cancelled')),
+     "trigger" TEXT NOT NULL CHECK ("trigger" IN ('manual', 'schedule')),
+     scope TEXT NOT NULL,
+     score_number INTEGER,
+     score_grade TEXT,
+     counts TEXT,
+     started_at INTEGER,
+     finished_at INTEGER,
+     error TEXT,
+     created_by TEXT
+   );
+   CREATE TABLE scan_tools (
+     id INTEGER PRIMARY KEY,
+     scan_id INTEGER NOT NULL REFERENCES scans(id) ON DELETE CASCADE,
+     tool TEXT NOT NULL,
+     state TEXT NOT NULL,
+     started_at INTEGER,
+     finished_at INTEGER,
+     summary TEXT,
+     error TEXT
+   );
+   CREATE TABLE findings (
+     id INTEGER PRIMARY KEY,
+     scan_id INTEGER NOT NULL REFERENCES scans(id) ON DELETE CASCADE,
+     tool TEXT NOT NULL,
+     category TEXT NOT NULL,
+     severity TEXT NOT NULL CHECK (severity IN ('critical', 'high', 'medium', 'low', 'info')),
+     title TEXT NOT NULL,
+     where_at TEXT,
+     evidence_enc TEXT,
+     why TEXT,
+     fix TEXT,
+     cve TEXT,
+     dedupe_key TEXT
+   );
+   CREATE INDEX scan_targets_server ON scan_targets (server_id);
+   CREATE INDEX scans_target ON scans (target_id, id);
+   CREATE INDEX scan_tools_scan ON scan_tools (scan_id);
+   CREATE INDEX findings_scan ON findings (scan_id);`,
+  // Database logins the admin saved, and what each backup was asked to hold (for a retry).
+  `CREATE TABLE database_logins (
+     server_id INTEGER NOT NULL REFERENCES servers(id) ON DELETE CASCADE,
+     database_id TEXT NOT NULL,
+     username TEXT NOT NULL,
+     secret_enc TEXT NOT NULL,
+     updated_at INTEGER NOT NULL,
+     PRIMARY KEY (server_id, database_id)
+   );
+   ALTER TABLE backups ADD COLUMN selection TEXT;
+   ALTER TABLE backups ADD COLUMN parent_id INTEGER REFERENCES backups(id) ON DELETE SET NULL;`,
+  // 1: a part that Retry made. It stays 1 when the first backup is deleted and parent_id is cleared.
+  `ALTER TABLE backups ADD COLUMN part INTEGER NOT NULL DEFAULT 0;`,
 ];
 
 export function openDb(dataDir) {

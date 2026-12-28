@@ -2,8 +2,10 @@ import { stat } from 'node:fs/promises';
 import { pipeline } from 'node:stream/promises';
 import { Router } from 'express';
 import { AgeError } from '../age.js';
+import { field } from '../auth.js';
 import {
   MissingError,
+  backupRows,
   candidatesOf,
   checkSelection,
   emptySelection,
@@ -12,7 +14,9 @@ import {
 } from '../backup.js';
 import { FOLDERS } from '../discovery.js';
 import { GoogleError } from '../google.js';
+import { databaseLabel } from '../preflight.js';
 import { checkRetention, retentionOf, saveRetention } from '../retention.js';
+import { openProblems, partsOf, retryPlan, rootOf, unitState } from '../retry.js';
 import { FREQUENCIES, WEEKDAYS, checkSchedule } from '../scheduler.js';
 import { STATUS, findServer, size } from './servers.js';
 
@@ -25,9 +29,6 @@ const STATES = {
 };
 
 export const bytes = (value) => (value < 1024 ? `${value} bytes` : size(value / 1024));
-
-const databaseLabel = ({ kind, where, container }) =>
-  `${kind === 'mysql' ? 'MySQL or MariaDB' : 'PostgreSQL'} ${where === 'host' ? 'on the server' : `in container ${container}`}`;
 
 /** The checkboxes and the typed folders, for a selection or for none saved yet. */
 function choices(candidates, selection) {
@@ -69,10 +70,53 @@ function choices(candidates, selection) {
   return { folders, volumes, databases, more: typed.join('\n') };
 }
 
+const itemLabels = ({ folders = [], volumes = [], databases = [] }) => [
+  ...folders,
+  ...volumes.map((name) => `volume ${name}`),
+  ...databases.map((id) => {
+    const [kind, where, ...rest] = id.split(':');
+    return databaseLabel({ kind, where, container: rest.join(':') });
+  }),
+];
+
+/** What the archive of a backup holds, in words. */
+export function holds(row) {
+  const { folders = [], volumes = [], databases = [] } = row.contents ? JSON.parse(row.contents) : {};
+  return itemLabels({ folders: folders.map((f) => f.name), volumes: volumes.map((v) => v.name), databases }).join(', ');
+}
+
+/**
+ * What the list says about one backup and Retry. rows: all backups of the server.
+ * Returns {retry, parts, done, problems, first, orphan}.
+ */
+function retryView(row, rows, saved) {
+  const view = { retry: null, parts: [], done: 0, problems: row.problems?.split('\n') ?? [], first: null, orphan: false };
+  if (row.part) {
+    view.first = rootOf(row, rows);
+    view.orphan = !view.first;
+  } else {
+    const parts = partsOf(row, rows);
+    const { data, complete } = unitState(row, parts);
+    view.parts = data.map((part) => ({ ...part, holds: holds(part) }));
+    if (complete) view.done = 1 + data.length;
+    // What a part fetched is no problem of the first one any more.
+    if (data.length) view.problems = openProblems([row], [row, ...data]);
+  }
+  if (row.state !== 'failed' && row.state !== 'partial') return view;
+  const plan = retryPlan(row, rows, saved);
+  if (!plan.error) {
+    view.retry =
+      plan.kind === 'part'
+        ? { label: 'Retry missing part', fetch: itemLabels(plan.selection).join(', ') }
+        : { label: 'Retry whole backup', fetch: '' };
+  }
+  return view;
+}
+
 export const list = (value) => [value ?? []].flat().map(String);
 
 export function backupsRoutes(context) {
-  const { db, google, backups, restores, scheduler, imports } = context;
+  const { db, google, backups, restores, scheduler, imports, logins, preflight } = context;
   const router = Router();
 
   const withServer = (handler) => (req, res, next) => {
@@ -111,11 +155,13 @@ export function backupsRoutes(context) {
     return { state, text, restoring: restoring.length > 0 };
   }
 
-  function page(res, status, server, { error = null, form = null, scheduleForm = null, keepForm = null } = {}) {
+  function page(res, status, server, { error = null, form = null, scheduleForm = null, keepForm = null, loginForm = null } = {}) {
     const candidates = candidatesOf(server);
     const { selection, schedule } = savedSettings(db, server.id);
     const info = server.info ? JSON.parse(server.info) : null;
     const what = choices(candidates, selection);
+    const shown = rows(server.id);
+    const all = backupRows(db, server.id);
     if (form) {
       for (const [key, values] of [['folders', form.folders], ['volumes', form.volumes], ['databases', form.databases]]) {
         for (const choice of what[key]) choice.checked = values.includes(choice.value);
@@ -137,9 +183,16 @@ export function backupsRoutes(context) {
       keep: keepForm ?? retentionOf(db, server.id),
       frequencies: FREQUENCIES,
       weekdays: WEEKDAYS,
-      backups: rows(server.id),
+      backups: shown,
+      retries: new Map(
+        shown.map((row) => [row.id, retryView(all.find((other) => other.id === row.id), all, selection)]),
+      ),
+      partOfAnother: (row) => Boolean(row.trigger === 'import' && row.manifest && JSON.parse(row.manifest).partOf),
       states: STATES,
       poll: pollState(server.id),
+      check: preflight.state(server.id),
+      saved: new Map(logins.list(server.id).map((login) => [login.databaseId, login.username])),
+      loginForm,
       older: imports.olderOf(server.id),
       restores: db.prepare('SELECT * FROM restores WHERE server_id = ? ORDER BY id DESC LIMIT 10').all(server.id),
       bytes,
@@ -148,7 +201,72 @@ export function backupsRoutes(context) {
 
   const back = (res, server) => res.redirect(303, `/servers/${server.id}/backups`);
 
-  router.get('/servers/:id/backups', withServer((req, res, server) => page(res, 200, server)));
+  router.get(
+    '/servers/:id/backups',
+    withServer((req, res, server) => {
+      preflight.auto(server.id);
+      page(res, 200, server);
+    }),
+  );
+
+  router.get(
+    '/servers/:id/backups/check/state',
+    withServer((req, res, server) => {
+      const { seq, running } = preflight.state(server.id);
+      res.json({ state: `${seq}:${running ? 1 : 0}` });
+    }),
+  );
+
+  router.post(
+    '/servers/:id/backups/check',
+    withServer((req, res, server) => {
+      const { error } = preflight.start(server.id);
+      if (error) res.flash('error', error);
+      back(res, server);
+    }),
+  );
+
+  /** The database that a login form names, when this server has it or it is saved to be backed up. */
+  const knownDatabase = (server, value) => {
+    const known = [
+      ...candidatesOf(server).databases.map((d) => d.id),
+      ...(savedSettings(db, server.id).selection?.databases ?? []),
+    ];
+    return known.includes(value) ? value : null;
+  };
+  const UNKNOWN_DATABASE = 'This database is not known. Reload the page and try again.';
+
+  router.post(
+    '/servers/:id/backups/login',
+    withServer(async (req, res, server) => {
+      const databaseId = knownDatabase(server, field(req, 'database'));
+      if (!databaseId) return page(res, 400, server, { error: UNKNOWN_DATABASE });
+      const entered = { username: field(req, 'username'), password: field(req, 'password') };
+      const refuse = (error) =>
+        page(res, 400, server, { error, loginForm: { databaseId, username: entered.username } });
+      const tested = await preflight.testLogin(server, databaseId, entered);
+      if (tested.error) return refuse(tested.error);
+      // The server may have been deleted while the database answered.
+      if (!findServer(db, server.id)) return res.redirect(303, '/servers');
+      const { error } = logins.save(server.id, databaseId, entered);
+      if (error) return refuse(error);
+      preflight.start(server.id, { changed: true });
+      res.flash('success', 'The login works. It is saved.');
+      back(res, server);
+    }),
+  );
+
+  router.post(
+    '/servers/:id/backups/login/remove',
+    withServer((req, res, server) => {
+      const databaseId = knownDatabase(server, field(req, 'database'));
+      if (!databaseId) return page(res, 400, server, { error: UNKNOWN_DATABASE });
+      logins.remove(server.id, databaseId);
+      preflight.start(server.id, { changed: true });
+      res.flash('success', 'The login is removed.');
+      back(res, server);
+    }),
+  );
 
   router.get('/servers/:id/backups/state', withServer((req, res, server) => res.json(pollState(server.id))));
 
@@ -213,7 +331,9 @@ export function backupsRoutes(context) {
         savedSettings(db, server.id).selection,
       );
       if (error) return page(res, 400, server, { error, form });
+      const before = savedSettings(db, server.id).selection;
       saveSelection(db, server.id, selection);
+      const changed = JSON.stringify(before) !== JSON.stringify(selection);
       if (body.action === 'run') {
         const result = backups.startBackup(server.id, 'manual');
         if (result.error) res.flash('error', result.error);
@@ -221,6 +341,8 @@ export function backupsRoutes(context) {
       } else {
         res.flash('success', 'Saved.');
       }
+      // Refused while the backup runs, but the result of another selection is gone either way.
+      preflight.start(server.id, { changed: changed || body.action !== 'run' });
       back(res, server);
     }),
   );
@@ -259,6 +381,19 @@ export function backupsRoutes(context) {
       // Nothing is deleted now: that happens after the next backup.
       saveRetention(db, server.id, retention);
       res.flash('success', 'Saved.');
+      back(res, server);
+    }),
+  );
+
+  router.post(
+    '/servers/:id/backups/:backupId/retry',
+    withServer((req, res, server, next) => {
+      const { backupId } = req.params;
+      if (!/^\d{1,15}$/.test(backupId)) return next();
+      const result = backups.retryBackup(server.id, Number(backupId));
+      if (result.notFound) return next();
+      if (result.error) res.flash('error', result.error);
+      else res.flash('success', result.kind === 'part' ? 'Retry of the missing part started.' : 'Backup started.');
       back(res, server);
     }),
   );

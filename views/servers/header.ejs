@@ -8,8 +8,9 @@
     <form method="post" action="/servers/<%= server.id %>/refresh">
       <button class="button button-secondary" type="submit">Refresh</button>
     </form>
+    <a class="button button-secondary" href="/checks/new?server=<%= server.id %>">Security check</a>
     <a class="button button-secondary" href="/servers/<%= server.id %>/edit">Edit</a>
-    <form method="post" action="/servers/<%= server.id %>/delete" data-confirm="Delete <%= server.name %> from this app? Its schedule and the backups on this app's disk are removed. Files in Google Drive stay. The server itself is not changed.">
+    <form method="post" action="/servers/<%= server.id %>/delete" data-confirm="Delete <%= server.name %> from this app? Its schedule, its security checks and the backups on this app's disk are removed. Files in Google Drive stay. The server itself is not changed.">
       <button class="button button-danger" type="submit">Delete</button>
     </form>
   </div>

@@ -14,6 +14,7 @@ import {
   removeScript,
   verifyScript,
 } from './restore-script.js';
+import { loginData } from './db-logins.js';
 import { SshError, asRoot, connect, detectSudo, run, stream, sudoPassword } from './ssh.js';
 
 const MAX_RUN_MS = 24 * 60 * 60 * 1000;
@@ -215,6 +216,7 @@ export function createRestores(context) {
       done: new Promise((resolve) => (done = resolve)),
     };
     jobs.set(server.id, job);
+    context.preflight?.drop(server.id);
     runJob(job, server, backup, { mode, target, safety: safety && mode !== 'folder', ...chosen })
       .catch((error) => console.error(`Restore ${id} stopped: ${error.message}`))
       .finally(() => {
@@ -421,11 +423,18 @@ export function createRestores(context) {
       job.phase = 'apply';
       job.stop = () => conn.end();
       let applied;
+      const logins = order.mode === 'folder' ? [] : context.logins.forDatabases(server.id, order.databases);
       try {
         applied = await report(
           job,
           conn,
-          (marker) => asRoot(access, applyScript(dir, order, marker), sudoPassword(conn)),
+          (marker) =>
+            asRoot(
+              access,
+              applyScript(dir, { ...order, logins: logins.length > 0 }, marker),
+              sudoPassword(conn),
+              loginData(marker, logins),
+            ),
           problems,
           false,
         );

@@ -1,6 +1,6 @@
 // The remote half of a restore: POSIX sh scripts that receive, check and apply an archive.
 // Every value goes through shellQuote. Reports go to stderr behind a random marker.
-import { CONTAINER_FACTS } from './backup-script.js';
+import { CONTAINER_FACTS, LOGIN_SH, MYSQL_NEEDS, POSTGRES_NEEDS } from './backup-script.js';
 import { shellQuote } from './ssh.js';
 
 const CONTAINER = /^[A-Za-z0-9][A-Za-z0-9_.-]*$/;
@@ -186,6 +186,15 @@ const MYSQL_IMPORT = String.raw`val() {
 }
 if command -v mariadb >/dev/null 2>&1; then c=mariadb; else c=mysql; fi
 m=$1; shift
+# The saved login comes first on stdin, up to #end. The option file goes to the client on fd 3.
+if [ "$m" = saved ]; then
+  o=''
+  while IFS= read -r l && [ "$l" != '#end' ]; do o="$o$l
+"; done
+  exec 4<&0
+  printf '%s' "$o" | "$c" --defaults-extra-file=/dev/fd/3 "$@" 3<&0 0<&4
+  exit
+fi
 if [ "$m" = root ]; then
   val MARIADB_ROOT_PASSWORD; p=$v
   [ -n "$p" ] || { val MYSQL_ROOT_PASSWORD; p=$v; }
@@ -200,7 +209,12 @@ val MARIADB_PASSWORD; p=$v
 MYSQL_PWD=$p; export MYSQL_PWD
 exec "$c" -u"$u" "$@"`;
 
-const POSTGRES_IMPORT = 'exec psql -X -q -A -t -U "${POSTGRES_USER:-postgres}" -d postgres';
+const POSTGRES_IMPORT = String.raw`if [ "$` + '{1:-}' + String.raw`" = saved ]; then
+  shift
+  IFS= read -r u; IFS= read -r PGPASSWORD; export PGPASSWORD
+  exec psql -w "$@" -X -q -A -t -U "$u" -d postgres
+fi
+exec psql -X -q -A -t -U "$` + '{POSTGRES_USER:-postgres}' + String.raw`" -d postgres`;
 
 // The app must still be able to log in after files were put back.
 const REACHABLE = String.raw`
@@ -593,12 +607,22 @@ running() {
 
 sql() { tar -xzOf "$A" -- "$1" 2>/dev/null; }
 
+# A login inside a container: saved, root or user. On the server, opt holds the option to use.
 my_run() {
-  as=$1; shift
-  if [ -n "$box" ]; then docker exec -i "$box" sh -c "$MYSQL_IMPORT" sh "$as" "$@"
-  elif [ "$as" = root ]; then "$client" "$@"
-  else "$client" --defaults-file=/etc/mysql/debian.cnf "$@"
+  by=$1; shift
+  if [ -z "$box" ]; then "$client" $opt "$@"
+  elif [ "$by" = saved ]; then
+    { cat "$login"; echo '#end'; cat; } | docker exec -i "$box" sh -c "$MYSQL_IMPORT" sh saved "$@"
+  else docker exec -i "$box" sh -c "$MYSQL_IMPORT" sh "$by" "$@"
   fi
+}
+
+# Tries one login of the server's own MySQL.
+my_probe() {
+  src=$1; shift
+  if "$client" "$@" -e 'SELECT 1' </dev/null >/dev/null 2>"$T/err"; then as=$src; opt=$` + '{1:-}' + String.raw`; return 0; fi
+  if denied; then needs=1; fi
+  return 1
 }
 
 # mysql_back <container or empty> <member> <label>
@@ -624,16 +648,31 @@ mysql_back() {
   done <"$T/names"
   # A dump of one database was made with the database's own user, and goes back the same way.
   tries='user root'
-  if [ -n "$full" ]; then tries=root; [ -n "$box" ] || tries='root user'; fi
+  [ -z "$full" ] || tries=root
   as=''
+  opt=''
+  needs=''
+  login=$L/mysql-host
+  [ -z "$box" ] || login=$L/mysql-docker-$box
+  [ ! -s "$login" ] || tries="saved $tries"
   i=0
   while [ -z "$as" ] && [ "$i" -lt 60 ]; do
-    for t in $tries; do
-      if my_run "$t" -e 'SELECT 1' </dev/null >/dev/null 2>&1; then as=$t; break; fi
-    done
+    if [ -z "$box" ]; then
+      mysql_sources my_probe "$login"
+      [ -z "$needs" ] || break
+    else
+      for t in $tries; do
+        if my_run "$t" -e 'SELECT 1' </dev/null >/dev/null 2>"$T/err"; then as=$t; break; fi
+        if denied; then needs=1; fi
+      done
+    fi
     [ -n "$as" ] || { sleep 1; i=$((i + 1)); }
   done
-  if [ -z "$as" ]; then problem "Database not restored, could not log in: $3"; return 0; fi
+  if [ -z "$as" ]; then
+    if [ -n "$needs" ]; then problem "Database not restored ($3): ` + MYSQL_NEEDS + String.raw`"
+    else problem "Database not restored, could not log in: $3"; fi
+    return 0
+  fi
   did=1
   { cat "$T/drops"; sql "$dump"; if [ -n "$full" ]; then printf '\nFLUSH PRIVILEGES;\n'; fi; } |
     my_run "$as" --force >/dev/null 2>"$T/err"
@@ -642,14 +681,21 @@ mysql_back() {
   report "$3" "$rc"
 }
 
+# way is empty for the login as before, or tcp or socket for the saved one.
 pg_run() {
-  if [ -n "$box" ]; then docker exec -i "$box" sh -c "$POSTGRES_IMPORT"
+  if [ -n "$way" ]; then
+    h=''
+    [ "$way" != tcp ] || h='-h 127.0.0.1'
+    if [ -n "$box" ]; then { cat "$login"; cat; } | docker exec -i "$box" sh -c "$POSTGRES_IMPORT" sh saved $h
+    else PGPASSFILE="$login" psql $h -w -X -q -A -t -U "$pguser" -d postgres
+    fi
+  elif [ -n "$box" ]; then docker exec -i "$box" sh -c "$POSTGRES_IMPORT"
   elif [ "$(id -u)" = 0 ]; then su postgres -s /bin/sh -c 'psql -X -q -A -t -d postgres'
   else psql -w -X -q -A -t -d postgres
   fi
 }
 
-pg_ask() { printf '%s\n' "$1" | pg_run 2>/dev/null; }
+pg_ask() { printf '%s\n' "$1" | pg_run 2>"$T/err"; }
 
 # postgres_back <container or empty> <member> <label>
 postgres_back() {
@@ -662,14 +708,33 @@ postgres_back() {
     return 0
   fi
   version=''
+  ways=now
+  needs=''
+  login=$L/postgres-host
+  [ -z "$box" ] || login=$L/postgres-docker-$box
+  if [ -s "$login" ]; then
+    ways='tcp socket now'
+    [ -n "$box" ] || IFS= read -r pguser <"$login.user"
+  fi
   i=0
   while [ "$i" -lt 60 ]; do
-    version=$(pg_ask 'SHOW server_version_num;')
+    for way in $ways; do
+      [ "$way" != now ] || way=''
+      version=$(pg_ask 'SHOW server_version_num;')
+      [ -n "$version" ] && break
+      if denied; then needs=1; fi
+    done
     [ -n "$version" ] && break
+    [ -z "$needs" ] || [ -n "$box" ] || break
     sleep 1
     i=$((i + 1))
   done
-  case $version in ''|*[!0-9]*) problem "Database not restored, could not log in: $3"; return 0 ;; esac
+  case $version in
+    ''|*[!0-9]*)
+      if [ -n "$needs" ]; then problem "Database not restored ($3): ` + POSTGRES_NEEDS + String.raw`"
+      else problem "Database not restored, could not log in: $3"; fi
+      return 0 ;;
+  esac
   if ! sql "$dump" | grep '^DROP DATABASE ' >/dev/null; then
     others=$(pg_ask "SELECT count(*) FROM pg_database WHERE NOT datistemplate AND datname <> 'postgres';")
     if [ "$others" != 0 ]; then
@@ -690,7 +755,7 @@ postgres_back() {
   fi
   rc=$?
   grep -E '(ERROR|FATAL|PANIC):|^psql: error' "$T/err" |
-    grep -v -E 'ERROR:  current (user|role) cannot be dropped|ERROR:  role .* already exists$' |
+    grep -v -E 'ERROR:  current (user|role) cannot be dropped|ERROR:  role .* already exists$|ERROR:  cannot drop role .* required by the database system$' |
     sed -e 's/^psql:[^ ]*:[0-9][0-9]*: //' -e "$QUOTED" >"$T/errors"
   report "$3" "$rc"
 }
@@ -705,16 +770,20 @@ export function applyScript(dir, order, marker) {
   // Volumes of a safety backup that no container was running on.
   const cold = order.cold ?? [];
   const inplace = mode !== 'folder';
+  // With logins, loginData must be sent on stdin, and is read before stdin is closed.
+  const logins = inplace && Boolean(order.logins);
   const lines = [
     `M=${shellQuote(marker)}`,
     head(dir),
     `trap '' HUP PIPE`,
-    'exec </dev/null',
+    ...(logins ? [] : ['exec </dev/null']),
     'umask 022',
     "stopped=''",
     inplace ? 'cleanup() { start_stopped; ssh_check; keys_back; rm -rf -- "$T"; }' : 'cleanup() { rm -rf -- "$T"; }',
     'trap cleanup EXIT',
     "trap 'exit 130' INT TERM",
+    ...(inplace ? [LOGIN_SH] : []),
+    ...(logins ? ['umask 077', 'read_logins', 'exec </dev/null', 'umask 022'] : []),
     COMMON,
     APPLY,
   ];

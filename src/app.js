@@ -1,6 +1,7 @@
 import path from 'node:path';
 import express from 'express';
 import { createBackups } from './backup.js';
+import { createDbLogins } from './db-logins.js';
 import { csrf, flash, loadSession, requireAuth } from './auth.js';
 import { loadCrypto } from './crypto.js';
 import { openDb } from './db.js';
@@ -8,13 +9,16 @@ import { createGoogle } from './google.js';
 import { createImports } from './imports.js';
 import { createMail } from './mail.js';
 import { createPasswords } from './passwords.js';
+import { createPreflight } from './preflight.js';
 import { createRestores } from './restore.js';
 import { createRetention } from './retention.js';
+import { createScans } from './scan/engine.js';
 import { authRoutes } from './routes/auth.js';
 import { backupsRoutes } from './routes/backups.js';
 import { googleRoutes } from './routes/google.js';
 import { importRoutes } from './routes/import.js';
 import { restoresRoutes } from './routes/restores.js';
+import { scansRoutes } from './routes/scans.js';
 import { serversRoutes } from './routes/servers.js';
 import { settingsRoutes } from './routes/settings.js';
 import { createScheduler } from './scheduler.js';
@@ -30,17 +34,21 @@ const CSP = [
   "form-action 'self' https://accounts.google.com",
 ].join('; ');
 
-export function createApp({ dataDir, googleEndpoints, googleOptions } = {}) {
+// scanOptions is for tests: { adapters, limits, lookup } of the security check.
+export function createApp({ dataDir, googleEndpoints, googleOptions, scanOptions } = {}) {
   const db = openDb(dataDir);
-  const context = { db, dataDir, googleEndpoints, crypto: loadCrypto(dataDir) };
+  const context = { db, dataDir, googleEndpoints, scanOptions, crypto: loadCrypto(dataDir) };
   context.google = createGoogle(context, googleOptions);
   context.passwords = createPasswords(context);
   // Before the backups: a restart makes messages for the ones it cut.
   context.mail = createMail(context);
+  context.logins = createDbLogins(context);
   context.backups = createBackups(context);
   context.retention = createRetention(context);
   context.restores = createRestores(context);
   context.imports = createImports(context);
+  context.preflight = createPreflight(context);
+  context.scans = createScans(context);
   context.scheduler = createScheduler(context);
 
   const app = express();
@@ -81,6 +89,7 @@ export function createApp({ dataDir, googleEndpoints, googleOptions } = {}) {
   app.use(backupsRoutes(context));
   app.use(restoresRoutes(context));
   app.use(importRoutes(context));
+  app.use(scansRoutes(context));
   app.use(googleRoutes(context));
 
   app.use((req, res) => {
@@ -111,9 +120,11 @@ export function createApp({ dataDir, googleEndpoints, googleOptions } = {}) {
     if (!open) return;
     open = false;
     context.scheduler.stop();
+    context.preflight.close();
     context.restores.close();
     context.imports.close();
     context.backups.close();
+    context.scans.close();
     context.mail.close();
     db.close();
   }

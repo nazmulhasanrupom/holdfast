@@ -7,9 +7,11 @@ import { Readable } from 'node:stream';
 import { StringDecoder } from 'node:string_decoder';
 import { encrypt, openAge } from './age.js';
 import { backupScript, newBackupMarker } from './backup-script.js';
+import { loginData } from './db-logins.js';
 import { databaseId } from './discovery.js';
 import { GoogleError } from './google.js';
 import { inspectArchive } from './inspect.js';
+import { BUSY, EMPTY, retryPlan } from './retry.js';
 import { SshError, asRoot, connect, detectSudo, shellQuote, stream, sudoPassword } from './ssh.js';
 
 export const DISK_FOLDER = 'server-manager-backups';
@@ -21,11 +23,10 @@ const MAX_LINE = 300;
 // Enough of the compressed file to read the description at its start.
 const HEAD_BYTES = 1024 * 1024;
 
-export const BUSY = 'A backup of this server is already running.';
+export { BUSY, EMPTY };
 export const SKIPPED = 'Skipped: the backup before it was still running.';
 export const RESTORING = 'A restore of this server is running. Wait for it to finish.';
 export const SKIPPED_RESTORE = 'Skipped: a restore was running.';
-export const EMPTY = 'Tick at least one thing to back up.';
 const RESTARTED = 'The app restarted during this backup.';
 const DRIVE_ENDED = 'Google access ended. Connect Google Drive again.';
 const READ_RESTARTED = 'The app restarted while reading this file. Import it again.';
@@ -149,6 +150,15 @@ export function savedSettings(db, serverId) {
   };
 }
 
+/** All backups of a server, with what Retry and the parts need. */
+export const backupRows = (db, serverId) =>
+  db
+    .prepare(
+      `SELECT id, "trigger", state, part, parent_id, selection, contents, problems, created_at
+       FROM backups WHERE server_id = ? ORDER BY id`,
+    )
+    .all(serverId);
+
 export function saveSelection(db, serverId, selection) {
   db.prepare(
     `INSERT INTO backup_settings (server_id, selection) VALUES (?, ?)
@@ -207,12 +217,16 @@ export function createBackups(context) {
     }
   }
 
-  function insert(server, trigger, target, state, { error = null, accountId = null } = {}) {
+  // parent: the backup that this one is a part of. part stays 1 when that one is deleted.
+  function insert(server, trigger, target, state, { error = null, accountId = null, selection, parent = null } = {}) {
     const now = Date.now();
+    // What was asked for, kept so that a failed backup can be tried again.
+    const asked = selection ?? savedSettings(db, server.id).selection;
     const { lastInsertRowid } = db
       .prepare(
-        `INSERT INTO backups (server_id, "trigger", state, target, file_name, account_id, error, created_at, finished_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO backups (server_id, "trigger", state, target, file_name, account_id, error, created_at, finished_at, selection,
+           parent_id, part)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         server.id,
@@ -224,12 +238,15 @@ export function createBackups(context) {
         error,
         now,
         state === 'failed' ? now : null,
+        asked ? JSON.stringify(asked) : null,
+        parent,
+        parent ? 1 : 0,
       );
     return Number(lastInsertRowid);
   }
 
   /** Queues a backup. Never throws: returns { id } and, when it did not start, { error }. */
-  function startBackup(serverId, trigger = 'manual') {
+  function startBackup(serverId, trigger = 'manual', { selection: asked, parent = null } = {}) {
     try {
       if (closed) return { error: 'The app is stopping.' };
       const server = db.prepare('SELECT * FROM servers WHERE id = ?').get(serverId);
@@ -247,22 +264,44 @@ export function createBackups(context) {
         return refuse(trigger === 'schedule' ? SKIPPED_RESTORE : RESTORING);
       }
       if (jobs.has(server.id)) return refuse(trigger === 'schedule' ? SKIPPED : BUSY);
-      const { selection } = savedSettings(db, server.id);
+      const selection = asked ?? savedSettings(db, server.id).selection;
       if (emptySelection(selection)) return refuse(EMPTY);
       if (drive && drive.state !== 'connected') {
         const error = drive.error ?? DRIVE_ENDED;
-        const id = insert(server, trigger, target, 'failed', { error, accountId: drive.account_id });
+        const id = insert(server, trigger, target, 'failed', { error, accountId: drive.account_id, selection, parent });
         context.mail?.backupEnded(id);
         return { id, error };
       }
-      const id = insert(server, trigger, target, 'queued', { accountId: drive?.account_id });
+      const id = insert(server, trigger, target, 'queued', { accountId: drive?.account_id, selection, parent });
       addJob(id, server.id, target, selection);
+      // A check of this server would only look at a server in the middle of a backup.
+      context.preflight?.drop(server.id);
       pump();
       return { id };
     } catch (error) {
       console.error(`Could not start a backup of server ${serverId}: ${error.message}`);
       return { error: 'The backup could not be started. Check the container log.' };
     }
+  }
+
+  /**
+   * Tries a failed or partly done backup again: only the missing items, as a part of the first one,
+   * or else everything. Returns {id, kind} or {error}; notFound when the server has no such backup.
+   */
+  function retryBackup(serverId, backupId) {
+    const rows = backupRows(db, serverId);
+    const backup = rows.find((row) => row.id === backupId);
+    if (!backup) return { error: 'This backup no longer exists.', notFound: true };
+    const plan = retryPlan(backup, rows, savedSettings(db, serverId).selection);
+    if (plan.error) return { error: plan.error };
+    if (context.retention.deleting(plan.root.id)) return { error: 'This backup is being deleted.' };
+    const parent = plan.kind === 'part' ? plan.root.id : null;
+    const result = startBackup(serverId, 'manual', { selection: plan.selection, parent });
+    // An older backup has no record of what was asked. From now on it must not move.
+    if (parent && result.id) {
+      db.prepare('UPDATE backups SET selection = ? WHERE id = ? AND selection IS NULL').run(JSON.stringify(plan.asked), parent);
+    }
+    return { ...result, kind: plan.kind };
   }
 
   function addJob(id, serverId, target, selection, { safety = false } = {}) {
@@ -299,7 +338,7 @@ export function createBackups(context) {
     const drive = google.connection(server.id);
     if (drive && drive.state !== 'connected') return { error: drive.error ?? DRIVE_ENDED };
     const target = drive ? 'drive' : 'disk';
-    const id = insert(server, 'safety', target, 'queued', { accountId: drive?.account_id });
+    const id = insert(server, 'safety', target, 'queued', { accountId: drive?.account_id, selection });
     const job = addJob(id, server.id, target, selection, { safety: true });
     try {
       await runJob(job);
@@ -369,10 +408,16 @@ export function createBackups(context) {
       const access = await detectSudo(conn, server);
       check(job);
       const marker = newBackupMarker();
+      const logins = context.logins.forDatabases(server.id, job.selection.databases);
       const command = asRoot(
         access,
-        backupScript(job.selection, marker, { manifest: describe(job, server), safety: job.safety }),
+        backupScript(job.selection, marker, {
+          manifest: describe(job, server),
+          safety: job.safety,
+          logins: logins.length > 0,
+        }),
         sudoPassword(conn),
+        loginData(marker, logins),
       );
       const remote = await stream(conn, command);
       job.stop = () => {
@@ -418,7 +463,8 @@ export function createBackups(context) {
     ).run(state, size, job.password && size !== null ? job.bytes : null, fileId, contents, manifest, problems.length ? problems.join('\n') : null, failure, Date.now(), job.id);
     // Only stores a message; it is sent apart from the backup.
     context.mail?.backupEnded(job.id);
-    if (state !== 'done' || job.safety) return;
+    // A part counts only when it makes the first backup whole.
+    if (state !== 'done' || job.safety || !context.retention.counts(job.id)) return;
     // Trouble with old backups is no error of this one.
     await context.retention
       .afterBackup(job.serverId)
@@ -428,7 +474,11 @@ export function createBackups(context) {
   /** What the app knows about a backup before it starts. It goes into the archive. */
   function describe(job, server) {
     const info = server.info ? JSON.parse(server.info) : null;
-    const { created_at: createdAt } = db.prepare('SELECT created_at FROM backups WHERE id = ?').get(job.id);
+    const { created_at: createdAt, parent_id: parent } = db
+      .prepare('SELECT created_at, parent_id FROM backups WHERE id = ?')
+      .get(job.id);
+    const first = parent && db.prepare('SELECT manifest FROM backups WHERE id = ?').get(parent)?.manifest;
+    const partOf = first ? JSON.parse(first).backupId : null;
     const { name, host, port, username } = server;
     return {
       format: 1,
@@ -437,6 +487,7 @@ export function createBackups(context) {
       createdAt: new Date(createdAt).toISOString(),
       server: { name, host, port, username, os: info?.os?.name ?? null, hostname: info?.hostname ?? null },
       ...(job.safety && { safety: true }),
+      ...(partOf && { partOf }),
     };
   }
 
@@ -597,6 +648,7 @@ export function createBackups(context) {
 
   return {
     startBackup,
+    retryBackup,
     safetyBackup,
     /** Stops the job of a server, for the restore that runs it. */
     abort: (serverId, reason) => jobs.has(serverId) && abort(jobs.get(serverId), reason),

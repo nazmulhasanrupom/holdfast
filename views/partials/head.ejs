@@ -17,6 +17,7 @@
     <span class="brand">Holdfast</span>
     <nav aria-label="Main">
       <a href="/servers"<% if (path.startsWith('/servers')) { %> aria-current="page"<% } %>>Servers</a>
+      <a href="/checks"<% if (path.startsWith('/checks')) { %> aria-current="page"<% } %>>Security check</a>
       <a href="/import"<% if (path.startsWith('/import')) { %> aria-current="page"<% } %>>Import</a>
       <a href="/settings"<% if (path.startsWith('/settings')) { %> aria-current="page"<% } %>>Settings</a>
     </nav>

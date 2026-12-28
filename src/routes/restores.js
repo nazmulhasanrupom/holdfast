@@ -1,9 +1,10 @@
 import { Router } from 'express';
 import { BACKUP_RUNNING, cleanTarget, restorableItems } from '../restore.js';
-import { RESTORING } from '../backup.js';
+import { RESTORING, backupRows } from '../backup.js';
 import { planRestore } from '../restore-plan.js';
 import { databaseName } from '../restore-script.js';
-import { bytes, list } from './backups.js';
+import { holdsData, partsOf, rootOf, unitState } from '../retry.js';
+import { bytes, holds, list } from './backups.js';
 import { STATUS, findServer } from './servers.js';
 
 const label = (id) => {
@@ -34,6 +35,22 @@ export function restoresRoutes(context) {
     return backup ? handler(req, res, server, backup) : next();
   };
 
+  /**
+   * The other backups that belong to this one, when Retry made parts: {others, first, whole}.
+   * first is the root of a part; it is null for the root itself and for a deleted one.
+   */
+  function unitOf(backup) {
+    const rows = backupRows(db, backup.server_id);
+    const row = rows.find((other) => other.id === backup.id);
+    const root = rootOf(row, rows);
+    if (!root) return { orphan: true, others: [], first: null, whole: false };
+    const parts = partsOf(root, rows);
+    const others = [root, ...parts.filter(holdsData)]
+      .filter((other) => other.id !== row.id && holdsData(other))
+      .map((other) => ({ id: other.id, createdAt: other.created_at, holds: holds(other) }));
+    return { orphan: false, others, first: root.id === row.id ? null : root, whole: unitState(root, parts).complete };
+  }
+
   /** The server to restore to: the chosen one, or the one of the backup. */
   const targetOf = (value, server) => (value ? findServer(db, String(value)) : null) ?? server;
 
@@ -48,6 +65,8 @@ export function restoresRoutes(context) {
       status: STATUS[server.info_state],
       backup,
       bytes,
+      unit: unitOf(backup),
+      partOfAnother: Boolean(backup.trigger === 'import' && manifest?.partOf),
       error,
       to,
       undoOf:

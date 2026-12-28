@@ -86,6 +86,47 @@ To unpack one, use an empty folder:
 
 Check the status of each backup. "Details" lists anything that was left out.
 
+### Retry
+
+A failed or partly done backup has a Retry button. Its text says what it does.
+
+- "Retry missing part" makes a small new backup of only the items that are not in the first one,
+  such as a database that needed a login. Save the login first.
+  When everything is there, the first backup shows "Done in 2 parts" (or more).
+  To get everything back, restore the first backup and each part. Each restore page names the others.
+- "Retry whole backup" makes the whole backup again. This is for a failed backup, or when something
+  inside a folder could not be read.
+
+A backup that was cut off starts again from zero: an archive is one stream, so it cannot be continued.
+
+### The check before a backup
+
+The top of the Backups page says whether a backup of what you saved would work.
+The check only reads. It uses one temporary folder in `/var/tmp` and removes it.
+It runs after you save, on "Check now", and when the page opens and the last result is older than a day.
+For each database it makes a test copy of the structure only, and throws it away.
+"Back up now" still works when there are problems. What is listed as missing is not in the backup.
+
+### Database logins
+
+When a database asks for a password, enter the login on its line.
+Holdfast tests it first and stores it encrypted. It is never shown again.
+It goes to the server over SSH input, not on a command line.
+
+For MySQL or MariaDB on the server, backup and restore try these, in this order:
+
+1. The login saved in Holdfast.
+2. No password, as the server itself allows.
+3. `/root/.my.cnf`
+4. `/etc/mysql/debian.cnf`
+5. Password files of hosting panels, as root only:
+   `/etc/psa/.psa.shadow`, `/usr/local/directadmin/conf/my.cnf`, `/etc/cyberpanel/mysqlPassword`,
+   `/usr/local/hestia/conf/mysql.conf`, `/usr/local/vesta/conf/mysql.conf`, `/root/.digitalocean_password`
+
+A password found in such a file is used on the spot. It is not copied to Holdfast and not shown.
+A database in a container gets the saved login first, then the login in the container's settings.
+Holdfast never resets a database password and never restarts a database.
+
 ## Restore
 
 Open a server, then Backups, then "Restore" beside a backup.
@@ -130,6 +171,7 @@ The last 3 safety backups of a server are kept.
 On the Backups page, under "Keep", old backups are deleted by themselves. The default keeps the last 7.
 Older backups are deleted for good, also in Google Drive. Imported backups are never deleted.
 This happens only after a new backup that is done, never after a failed or partly done one.
+A backup and its retry parts count as one and are deleted together. A part never counts by itself.
 A server that had backups before this feature came starts with it off.
 
 ## Import

@@ -174,14 +174,15 @@ const PREFIX = {
 /**
  * Builds { command, input } for a script. mode is a result of detectSudo.
  * The sudo password only ever travels as input, never in the command.
+ * data follows it on stdin; the script must read it and then close stdin itself.
  */
-export function asRoot(mode, script, password = '') {
+export function asRoot(mode, script, password = '', data = '') {
   if (!Object.hasOwn(PREFIX, mode)) throw new Error(`Unknown access mode: ${mode}`);
   // With a password, stdin is closed to the script, so it can never read what sudo left there.
-  const setup = `LC_ALL=C; export LC_ALL\n${mode === 'password' ? 'exec </dev/null\n' : ''}`;
+  const setup = `LC_ALL=C; export LC_ALL\n${mode === 'password' && !data ? 'exec </dev/null\n' : ''}`;
   return {
     command: `${PREFIX[mode]}sh -c ${shellQuote(setup + script)}`,
-    input: mode === 'password' ? `${password}\n` : '',
+    input: (mode === 'password' ? `${password}\n` : '') + data,
   };
 }
 

@@ -7,17 +7,26 @@ const CONTAINER = /^[A-Za-z0-9][A-Za-z0-9_.-]*$/;
 
 export const newBackupMarker = () => `@@SMB-${randomBytes(12).toString('hex')}`;
 
+export const MYSQL_NEEDS = 'MySQL needs a password. Add the database login.';
+export const POSTGRES_NEEDS = 'PostgreSQL needs a password. Add the database login.';
+
 // Runs inside the container, so its passwords never appear in a command line on the host.
 const MYSQL_INNER = String.raw`val() {
   eval "v=\${$1:-}; f=\${$1_FILE:-}"
   if [ -z "$v" ] && [ -n "$f" ] && [ -r "$f" ]; then v=$(cat "$f"); fi
 }
 if command -v mariadb-dump >/dev/null 2>&1; then d=mariadb-dump; else d=mysqldump; fi
-if [ "$1" = root ]; then
+w=$1; shift
+# The saved login arrives on stdin as an option file.
+if [ "$w" = saved ]; then
+  cat | "$d" --defaults-extra-file=/dev/stdin --all-databases --single-transaction --quick --routines --events "$@"
+  exit
+fi
+if [ "$w" = root ]; then
   val MARIADB_ROOT_PASSWORD; p=$v
   [ -n "$p" ] || { val MYSQL_ROOT_PASSWORD; p=$v; }
   [ -z "$p" ] || { MYSQL_PWD=$p; export MYSQL_PWD; }
-  exec "$d" -uroot --all-databases --single-transaction --quick --routines --events
+  exec "$d" -uroot --all-databases --single-transaction --quick --routines --events "$@"
 fi
 val MARIADB_USER; u=$v
 [ -n "$u" ] || { val MYSQL_USER; u=$v; }
@@ -27,10 +36,97 @@ val MARIADB_DATABASE; b=$v
 [ -n "$b" ] || { val MYSQL_DATABASE; b=$v; }
 [ -n "$u" ] && [ -n "$b" ] || exit 9
 MYSQL_PWD=$p; export MYSQL_PWD
-exec "$d" -u"$u" --single-transaction --quick --no-tablespaces --databases "$b"`;
+exec "$d" -u"$u" --single-transaction --quick --no-tablespaces "$@" --databases "$b"`;
 
 // --clean, because a dump without it cannot be put over existing data.
-const POSTGRES_INNER = 'exec pg_dumpall -w --clean --if-exists -U "${POSTGRES_USER:-postgres}"';
+const POSTGRES_INNER = String.raw`w=$1; shift
+if [ "$w" = saved ]; then
+  IFS= read -r u; IFS= read -r PGPASSWORD; export PGPASSWORD
+  exec pg_dumpall -w --clean --if-exists -U "$u" "$@"
+fi
+exec pg_dumpall -w --clean --if-exists -U "$` + '{POSTGRES_USER:-postgres}' + String.raw`" "$@"`;
+
+/**
+ * Shell for the logins, used by backup, check and restore. It needs $M, $T and $T/err.
+ * A password only ever goes from stdin or a password file into a file in the temporary folder.
+ */
+export const LOGIN_SH = String.raw`
+L=$T/server-manager-login
+
+# The logins arrive on stdin (see loginData). Whatever comes before the first file is dropped.
+read_logins() {
+  mkdir -p "$L" || exit 91
+  f=''
+  while IFS= read -r line; do
+    case $line in
+      "$M end") break ;;
+      "$M file "*) f=$L/$` + '{line#"$M file "}' + String.raw` ;;
+      *) [ -z "$f" ] || printf '%s\n' "$line" >>"$f" ;;
+    esac
+  done
+}
+
+denied() { grep -Eq 'using password:|(error:?|ERROR) 1698|authentication failed|no password supplied' "$T/err"; }
+
+# A file of a hosting panel counts only when nobody but root or the panel could have written it.
+trusted() {
+  [ -f "$1" ] && [ ! -h "$1" ] && [ -r "$1" ] || return 1
+  set -- "$2" $(stat -c '%U %a' "$1" 2>/dev/null)
+  case " $1 " in *" $2 "*) ;; *) return 1 ;; esac
+  case $3 in ''|*[2367]?|*[2367]) return 1 ;; esac
+}
+
+# The first line of stdin as the password line of an option file.
+quoted() { sed -n '1{s/\r$//;s/\\/\\\\/g;s/"/\\"/g;s/.*/password="&"/;p;q;}'; }
+
+# Writes what a panel file says as an option file. The file is read as text, never run.
+panel_file() {
+  mkdir -p "$L" || return 1
+  (
+    umask 077
+    {
+    printf '[client]\n'
+    case $2 in
+      plesk) printf 'user="admin"\n'; quoted <"$1" ;;
+      root) printf 'user="root"\n'; quoted <"$1" ;;
+      directadmin) grep -E '^[[:space:]]*(user|password)[[:space:]]*=' "$1" ;;
+      hestia)
+        printf 'user="root"\n'
+        sed -n "s/.*USER='\([^']*\)'.*/user=\"\1\"/p" "$1" | head -n 1
+        sed -n "s/.*PASSWORD='\([^']*\)'.*/\1/p" "$1" | quoted ;;
+      digitalocean) printf 'user="root"\n'; sed -n 's/^root_mysql_pass="\(.*\)".*/\1/p' "$1" | quoted ;;
+    esac
+    } >"$L/panel"
+  )
+  grep -q '^[[:space:]]*password' "$L/panel"
+}
+
+# with_file <command> <where from> <option file>: the file alone, or with the server's own
+# settings when the file alone does not find the server.
+with_file() {
+  "$1" "$2" "--defaults-file=$3" && return 0
+  grep -q "Can't connect" "$T/err" || return 1
+  "$1" "$2" "--defaults-extra-file=$3"
+}
+
+panel() { trusted "$2" "root $4" && panel_file "$2" "$3" && with_file "$1" "$2" "$L/panel"; }
+
+# The logins of MySQL on the server, in order, until <command> succeeds. It is called with where
+# the login came from and the option for the client. $2 is the file of the saved login.
+mysql_sources() {
+  if [ -s "$2" ]; then with_file "$1" saved "$2" && return 0; fi
+  "$1" server && return 0
+  if [ "$(id -u)" = 0 ] && [ -f /root/.my.cnf ]; then "$1" /root/.my.cnf --defaults-extra-file=/root/.my.cnf && return 0; fi
+  if [ -f /etc/mysql/debian.cnf ]; then "$1" /etc/mysql/debian.cnf --defaults-file=/etc/mysql/debian.cnf && return 0; fi
+  [ "$(id -u)" = 0 ] || return 1
+  panel "$1" /etc/psa/.psa.shadow plesk psaadm ||
+    panel "$1" /usr/local/directadmin/conf/my.cnf directadmin diradmin ||
+    panel "$1" /etc/cyberpanel/mysqlPassword root cyberpanel ||
+    panel "$1" /usr/local/hestia/conf/mysql.conf hestia hestiaweb ||
+    panel "$1" /usr/local/vesta/conf/mysql.conf hestia '' ||
+    panel "$1" /root/.digitalocean_password digitalocean ''
+}
+`;
 
 const HEAD = String.raw`PATH="$PATH:/usr/local/sbin:/usr/local/bin:/usr/sbin:/sbin"; export PATH
 cd / || exit 90
@@ -107,30 +203,74 @@ volume() {
   if [ -n "$p" ]; then folder "$p"; name=$1; else problem "Docker volume not found, or Docker cannot be used: $1"; fi
 }
 
+said() { grep -v '^[[:space:]]*$' "$T/err" 2>/dev/null | tail -n 1; }
+
 dumped() {
   if [ "$1" = 0 ]; then dumps=1; got=-; return; fi
-  rm -f -- "$2"
-  problem "Database dump failed ($3): $(grep -v '^[[:space:]]*$' "$T/err" 2>/dev/null | tail -n 1)"
+  case $2 in "$T"/*) rm -f -- "$2" ;; esac
+  problem "Database dump failed ($3): $4"
+}
+
+# What the tries with the logins of one database found out.
+reset() { rc=1; used=''; fatal=''; kept=''; first=''; needs=''; }
+
+# Call after a try. Fails when another login may do better.
+tried() {
+  if [ "$rc" = 0 ]; then used=$1; return 0; fi
+  if ! grep -Eqi "access denied|permission denied for|authentication failed|no password supplied|using password:|can't connect|could not connect|connection to server .*failed|unknown (variable|option)|defaults handling" "$T/err"; then
+    fatal=$(said); return 0
+  fi
+  if denied; then needs=1; return 1; fi
+  [ -n "$first" ] || first=$(said)
+  [ "$1" != saved ] || kept=$(said)
+  return 1
+}
+
+why() {
+  if [ -n "$fatal$kept" ]; then printf '%s' "$fatal$kept"
+  elif [ -n "$needs" ]; then printf '%s needs a password. Add the database login.' "$1"
+  elif [ -n "$first" ]; then printf '%s' "$first"
+  else said
+  fi
+}
+
+mysql_dump() {
+  src=$1; shift
+  "$d" "$@" --all-databases --single-transaction --quick --routines --events $MORE >"$out" 2>"$T/err"
+  rc=$?
+  tried "$src"
 }
 
 mysql_host() {
-  out="$T/databases/mysql-host.sql"
+  out=$OUT; [ -n "$out" ] || out=$T/databases/mysql-host.sql
   d=''
   if command -v mariadb-dump >/dev/null 2>&1; then d=mariadb-dump
   elif command -v mysqldump >/dev/null 2>&1; then d=mysqldump
   fi
   if [ -z "$d" ]; then [ -n "$SAFE" ] || problem "Database dump failed (MySQL on the server): mysqldump was not found."; return; fi
-  "$d" --all-databases --single-transaction --quick --routines --events >"$out" 2>"$T/err"
+  reset
+  mysql_sources mysql_dump "$L/mysql-host"
+  dumped "$rc" "$out" "MySQL on the server" "$(why MySQL)"
+}
+
+pg_saved() {
+  PGPASSFILE="$L/postgres-host" "$bin" -w "$@" -U "$u" --clean --if-exists $MORE </dev/null >"$out" 2>"$T/err"
   rc=$?
-  if [ "$rc" != 0 ] && [ -f /etc/mysql/debian.cnf ]; then
-    "$d" --defaults-file=/etc/mysql/debian.cnf --all-databases --single-transaction --quick --routines --events >"$out" 2>"$T/err"
-    rc=$?
+  tried saved
+}
+
+pg_server() {
+  if [ "$(id -u)" = 0 ]; then
+    su postgres -s /bin/sh -c "$bin -w --clean --if-exists $MORE" </dev/null >"$out" 2>"$T/err"
+  else
+    "$bin" -w --clean --if-exists $MORE </dev/null >"$out" 2>"$T/err"
   fi
-  dumped "$rc" "$out" "MySQL on the server"
+  rc=$?
+  tried server
 }
 
 postgres_host() {
-  out="$T/databases/postgres-host.sql"
+  out=$OUT; [ -n "$out" ] || out=$T/databases/postgres-host.sql
   bin=$(command -v pg_dumpall 2>/dev/null)
   if [ -z "$bin" ]; then
     for f in /usr/lib/postgresql/*/bin/pg_dumpall /usr/pgsql-*/bin/pg_dumpall; do
@@ -138,33 +278,57 @@ postgres_host() {
     done
   fi
   if [ -z "$bin" ]; then [ -n "$SAFE" ] || problem "Database dump failed (PostgreSQL on the server): pg_dumpall was not found."; return; fi
-  if [ "$(id -u)" = 0 ]; then
-    su postgres -s /bin/sh -c "$bin -w --clean --if-exists" </dev/null >"$out" 2>"$T/err"
+  reset
+  if [ -s "$L/postgres-host" ]; then
+    IFS= read -r u <"$L/postgres-host.user"
+    pg_saved -h 127.0.0.1 || pg_saved || pg_server
   else
-    "$bin" -w --clean --if-exists </dev/null >"$out" 2>"$T/err"
+    pg_server
   fi
-  dumped $? "$out" "PostgreSQL on the server"
+  dumped "$rc" "$out" "PostgreSQL on the server" "$(why PostgreSQL)"
 }
 
 mysql_docker() {
   ! no_container "$1" || return 0
-  out="$T/databases/mysql-docker-$1.sql"
-  docker exec "$1" sh -c "$MYSQL_INNER" sh root </dev/null >"$out" 2>"$T/err"
+  out=$OUT; [ -n "$out" ] || out=$T/databases/mysql-docker-$1.sql
+  reset
+  if [ -s "$L/mysql-docker-$1" ]; then
+    docker exec -i "$1" sh -c "$MYSQL_INNER" sh saved $MORE <"$L/mysql-docker-$1" >"$out" 2>"$T/err"
+    rc=$?
+    if tried saved; then dumped "$rc" "$out" "MySQL in container $1" "$(why MySQL)"; return; fi
+  fi
+  docker exec "$1" sh -c "$MYSQL_INNER" sh root $MORE </dev/null >"$out" 2>"$T/err"
   rc=$?
   if [ "$rc" != 0 ]; then
     cp "$T/err" "$T/err.root"
-    docker exec "$1" sh -c "$MYSQL_INNER" sh user </dev/null >"$out" 2>"$T/err"
+    docker exec "$1" sh -c "$MYSQL_INNER" sh user $MORE </dev/null >"$out" 2>"$T/err"
     rc=$?
     [ "$rc" != 9 ] || cp "$T/err.root" "$T/err"
   fi
-  dumped "$rc" "$out" "MySQL in container $1"
+  tried container
+  dumped "$rc" "$out" "MySQL in container $1" "$(why MySQL)"
+}
+
+pg_box() {
+  docker exec -i "$1" sh -c "$POSTGRES_INNER" sh saved $2 $3 $MORE <"$L/postgres-docker-$1" >"$out" 2>"$T/err"
+  rc=$?
+  tried saved
 }
 
 postgres_docker() {
   ! no_container "$1" || return 0
-  out="$T/databases/postgres-docker-$1.sql"
-  docker exec "$1" sh -c "$POSTGRES_INNER" </dev/null >"$out" 2>"$T/err"
-  dumped $? "$out" "PostgreSQL in container $1"
+  out=$OUT; [ -n "$out" ] || out=$T/databases/postgres-docker-$1.sql
+  reset
+  if [ -s "$L/postgres-docker-$1" ]; then
+    if pg_box "$1" -h 127.0.0.1 || pg_box "$1"; then
+      dumped "$rc" "$out" "PostgreSQL in container $1" "$(why PostgreSQL)"
+      return
+    fi
+  fi
+  docker exec "$1" sh -c "$POSTGRES_INNER" sh container $MORE </dev/null >"$out" 2>"$T/err"
+  rc=$?
+  tried container
+  dumped "$rc" "$out" "PostgreSQL in container $1" "$(why PostgreSQL)"
 }
 `;
 
@@ -244,11 +408,11 @@ if [ -n "$gnu" ]; then
   else set -- -C "$T" databases -C / "$@"
   fi
   set -- -C "$T" $meta "$@"
-  { tar -cf - --no-unquote --exclude="$tb" --exclude=server-manager-backups \
+  { tar -cf - --no-unquote --exclude="$tb" --exclude=server-manager-backups --exclude=server-manager-login \
       --exclude=./proc --exclude=./sys --exclude=./dev --exclude=./run "$@" 2>"$T/tarerr"
     echo $? >"$T/tarrc"; } | gzip -c
 else
-  printf '%s\n' "$tb" server-manager-backups >"$T/exclude"
+  printf '%s\n' "$tb" server-manager-backups server-manager-login >"$T/exclude"
   [ -z "$dumps" ] || set -- databases "$@"
   set -- $meta "$@"
   { tar -cf - -X "$T/exclude" "$@" 2>"$T/tarerr"
@@ -290,7 +454,7 @@ exit 0
 export function backupScript(
   { folders = [], volumes = [], databases = [] },
   marker,
-  { manifest = { format: 1, app: 'server-manager' }, safety = false } = {},
+  { manifest = { format: 1, app: 'server-manager' }, safety = false, logins = false } = {},
 ) {
   const lines = [
     `M=${shellQuote(marker)}`,
@@ -299,19 +463,126 @@ export function backupScript(
     `POSTGRES_INNER=${shellQuote(POSTGRES_INNER)}`,
     `CONTAINER_FACTS=${shellQuote(CONTAINER_FACTS)}`,
     HEAD,
+    LOGIN_SH,
+    // loginData must then be sent on stdin.
+    ...(logins ? ['read_logins', 'exec </dev/null'] : []),
+    "MORE=''",
+    "OUT=''",
     `printf '%s' ${shellQuote(JSON.stringify(manifest))} >"$T/server-manager/manifest.json"`,
   ];
   databases.forEach((id, i) => {
-    const [kind, where, ...rest] = id.split(':');
-    const container = rest.join(':');
-    if (!['mysql', 'postgres'].includes(kind)) return;
-    if (where === 'host') lines.push(`${kind}_host; name=${shellQuote(id)}; item d ${i}`);
-    else if (where === 'docker' && CONTAINER.test(container)) {
-      lines.push(`${kind}_docker ${shellQuote(container)}; name=${shellQuote(id)}; item d ${i}`);
-    }
+    const call = dumpCall(id);
+    if (call) lines.push(`${call}; name=${shellQuote(id)}; item d ${i}`);
   });
   folders.forEach((path, i) => lines.push(`folder ${shellQuote(path)}; item f ${i}`));
   volumes.forEach((name, i) => lines.push(`volume ${shellQuote(name)}; item v ${i}`));
-  lines.push(DESCRIBE, ARCHIVE);
+  // The login files are gone before anything is archived.
+  lines.push('rm -rf -- "$L"', DESCRIBE, ARCHIVE);
+  return lines.join('\n');
+}
+
+/** The shell call that dumps one database, or null for an id that is not one. */
+function dumpCall(id) {
+  const [kind, where, ...rest] = String(id).split(':');
+  const container = rest.join(':');
+  if (!['mysql', 'postgres'].includes(kind)) return null;
+  if (where === 'host' && !rest.length) return `${kind}_host`;
+  return where === 'docker' && CONTAINER.test(container) ? `${kind}_docker ${shellQuote(container)}` : null;
+}
+
+/**
+ * Tries the logins of one database with a dump of the structure only, thrown away. With a
+ * saved login, loginData must be sent on stdin. Returns null for an id that is not a database.
+ */
+export function testScript(id, marker, { login = false } = {}) {
+  const call = dumpCall(id);
+  if (!call) return null;
+  const mysql = id.startsWith('mysql:');
+  return [
+    `M=${shellQuote(marker)}`,
+    "SAFE=''",
+    `MYSQL_INNER=${shellQuote(MYSQL_INNER)}`,
+    `POSTGRES_INNER=${shellQuote(POSTGRES_INNER)}`,
+    HEAD,
+    LOGIN_SH,
+    ...(login ? ['read_logins'] : []),
+    'exec </dev/null',
+    `MORE=${mysql ? '--no-data' : '--schema-only'}`,
+    mysql ? 'OUT=$T/test.sql' : 'OUT=/dev/null',
+    'reset',
+    call,
+    // A MySQL user that may not read everything still dumps what it sees. It does not see "mysql".
+    ...(mysql ? [`[ "$rc" != 0 ] || grep -q '^-- Current Database: .mysql.' "$OUT" || printf '%s limited\\n' "$M" >&2`] : []),
+    `printf '%s tested %s %s\\n' "$M" "$rc" "$used" >&2`,
+  ].join('\n');
+}
+
+// What the check asks the server before it tries the database logins. Answers go to stdout.
+const LOOK = String.raw`
+say() { printf '%s %s\n' "$M" "$1"; }
+problem() { say "problem $1"; }
+start=$(date +%s)
+to=''
+if command -v timeout >/dev/null 2>&1 && timeout 5 true >/dev/null 2>&1; then to=1; fi
+limit() { s=$1; shift; if [ -n "$to" ]; then timeout "$s" "$@"; else "$@"; fi; }
+# Size in KiB of a chosen folder. Left out when it cannot be measured quickly.
+size() {
+  [ -n "$to" ] && [ $(($(date +%s) - start)) -lt 60 ] || return 0
+  out=$(timeout 10 du -skx "$1" 2>/dev/null) && say "size $` + '{out%%[!0-9]*}' + String.raw`"
+}
+# Root reads everything. Anyone else may find files in a folder that stay closed.
+closed() {
+  [ "$(id -u)" != 0 ] || return 0
+  f=$(limit 20 find "$1" ! -type l ! -readable -print 2>/dev/null | head -n 1)
+  [ -z "$f" ] || problem "Not everything can be read, for example: $f"
+}
+looked() {
+  [ -n "$got" ] || return 0
+  say got
+  closed "$got"
+  size "$got"
+}
+# The size of a database, from the folders that hold its files.
+dumpsize() {
+  out=$("$@" 2>/dev/null | awk '{ n += $1 } END { if (NR) printf "%.0f", n }')
+  [ -z "$out" ] || say "dump $out"
+}
+for c in tar gzip; do command -v "$c" >/dev/null 2>&1 || say "tool $c"; done
+say "free $(df -Pk /var/tmp 2>/dev/null | awk 'NR == 2 { print $4 }')"
+`;
+
+const DOCKER = String.raw`
+if ! command -v docker >/dev/null 2>&1; then say 'docker missing'
+elif limit 30 docker version --format '{{.Server.Version}}' >/dev/null 2>&1; then say 'docker ok'
+else say 'docker refused'
+fi
+`;
+
+/**
+ * Builds the read-only script of the backup check for one selection. It follows the folder and
+ * volume rules of backupScript, and makes nothing but the temporary folder.
+ */
+export function preflightScript({ folders = [], volumes = [], databases = [] }, marker) {
+  const lines = [`M=${shellQuote(marker)}`, "SAFE=''", HEAD, LOOK];
+  if (volumes.length || databases.some((id) => id.split(':')[1] === 'docker')) lines.push(DOCKER);
+  databases.forEach((id, i) => {
+    const [kind, where, ...rest] = id.split(':');
+    const box = shellQuote(rest.join(':'));
+    lines.push(`say 'item d ${i}'`);
+    if (where === 'docker') {
+      const files = kind === 'mysql' ? '/var/lib/mysql' : '"${PGDATA:-/var/lib/postgresql/data}"';
+      lines.push(
+        `r=$(limit 30 docker inspect --type container -f '{{.State.Running}}' ${box} 2>/dev/null) || r=missing`,
+        'say "running $r"',
+        `[ "$r" != true ] || dumpsize limit 20 docker exec ${box} sh -c ${shellQuote(`du -sk ${files}`)}`,
+      );
+    } else {
+      const files = kind === 'mysql' ? '/var/lib/mysql' : '/var/lib/postgresql /var/lib/pgsql';
+      lines.push(`dumpsize limit 20 du -sk ${files}`);
+    }
+  });
+  folders.forEach((path, i) => lines.push(`say 'item f ${i}'; folder ${shellQuote(path)}; looked`));
+  volumes.forEach((name, i) => lines.push(`say 'item v ${i}'; volume ${shellQuote(name)}; looked`));
+  lines.push('say end', 'exit 0');
   return lines.join('\n');
 }

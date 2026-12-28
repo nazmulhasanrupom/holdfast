@@ -28,6 +28,8 @@ export async function startFakeGoogle() {
     },
     files,
     sessions,
+    /** The storageQuota of about.get. Without a limit, the space is unlimited. */
+    quota: { usage: '0' },
     revoked: [],
     refreshes: 0,
     log: [],
@@ -147,7 +149,7 @@ export async function startFakeGoogle() {
       return reply(200, { id: 'sent' });
     }
 
-    if (route === 'GET /drive/v3/about') return reply(200, { user: account });
+    if (route === 'GET /drive/v3/about') return reply(200, { user: account, storageQuota: fake.quota });
 
     const meta = (file) => ({
       id: file.id,

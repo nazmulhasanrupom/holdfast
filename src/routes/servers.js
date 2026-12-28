@@ -279,6 +279,8 @@ export function serversRoutes(context) {
       if (moved) db.prepare('UPDATE servers SET info = NULL, info_at = NULL WHERE id = ?').run(server.id);
     });
     if (!saved) return formPage(res, 400, server, values, NAME_TAKEN);
+    // What the last backup check found may belong to the old login.
+    context.preflight.removeServer(server.id);
     discover(context, server.id);
     res.flash('success', 'Server saved.');
     res.redirect(303, `/servers/${server.id}`);
@@ -288,8 +290,10 @@ export function serversRoutes(context) {
     const server = find(req.params.id);
     if (!server) return next();
     context.scheduler.remove(server.id);
+    context.preflight.removeServer(server.id);
     await context.restores.removeServer(server.id);
     await context.backups.removeServer(server.id);
+    await context.scans.removeServer(server.id);
     db.prepare('DELETE FROM servers WHERE id = ?').run(server.id);
     res.flash('success', `${server.name} was deleted.`);
     res.redirect(303, '/servers');

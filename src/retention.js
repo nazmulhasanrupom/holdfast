@@ -1,27 +1,62 @@
 // What the app deletes by itself: the old backups and safety backups of a server.
 import { rm } from 'node:fs/promises';
+import { OWN, holdsData, partsOf, unitState } from './retry.js';
 
 export const DEFAULT_KEEP = 7;
 const MAX_KEEP = 365;
 export const SAFETY_KEEP = 3;
 const FAILED_KEEP = 50;
-const OWN = new Set(['manual', 'schedule']);
 
 const newestFirst = (rows) => [...rows].sort((a, b) => b.id - a.id);
 
 /**
- * The ids to delete from the backups of one server. Only its own backups count: imported and
- * safety backups are never picked. The newest good backup always stays.
+ * One unit for each backup, or for a first backup with its parts. as: how it counts.
+ * A part whose first backup is gone is never a complete one.
  */
-export function pickExpired(rows, keep) {
+function unitOf(row, rows) {
+  if (row.part) return { rows: [row], id: row.id, newest: row.id, as: holdsData(row) ? 'partial' : row.state };
+  const parts = partsOf(row, rows);
+  const data = parts.filter(holdsData);
+  let as = row.state;
+  if (row.state === 'partial' && unitState(row, parts).complete) as = 'done';
+  else if (row.state === 'failed' && data.length) as = 'partial';
+  return { rows: [...newestFirst(parts), row], id: row.id, newest: Math.max(row.id, ...data.map((part) => part.id)), as };
+}
+
+/**
+ * What to delete from the backups of one server: a list of units, each a list of ids with the first
+ * backup last. A unit goes whole or not at all. Only the server's own backups count: imported and
+ * safety backups are never picked. The newest good backup always stays. A unit with a waiting or
+ * running job, or with an id in used, is left alone.
+ */
+export function pickUnits(rows, keep, used = new Set()) {
   const count = Math.max(1, Math.trunc(keep) || DEFAULT_KEEP);
   const own = newestFirst(rows.filter((row) => OWN.has(row.trigger)));
-  const done = own.filter((row) => row.state === 'done');
+  const roots = new Set(own.filter((row) => !row.part).map((row) => row.id));
+  const units = own.filter((row) => !row.part || !roots.has(row.parent_id)).map((row) => unitOf(row, own));
+  const done = units.filter((unit) => unit.as === 'done');
   // A partial one may hold what no newer one has, until enough complete ones are newer than it.
-  const partial = done.length >= count ? own.filter((row) => row.state === 'partial' && row.id < done[count - 1].id) : [];
+  const partial =
+    done.length >= count ? units.filter((unit) => unit.as === 'partial' && unit.newest < done[count - 1].id) : [];
+  const free = (unit) => unit.rows.every((row) => row.state !== 'queued' && row.state !== 'running' && !used.has(row.id));
+  const picked = [...done.slice(count), ...partial].filter(free).map((unit) => unit.rows.map((row) => row.id));
+  // Only the list of failed tries is trimmed: a failed one has no file.
+  const gone = new Set(picked.flat());
+  const busy = new Set(units.filter((unit) => !free(unit)).flatMap((unit) => unit.rows.map((row) => row.id)));
   const failed = own.filter((row) => row.state === 'failed').slice(FAILED_KEEP);
-  return [...done.slice(count), ...partial, ...failed].map((row) => row.id);
+  for (const row of failed) {
+    if (gone.has(row.id) || busy.has(row.id)) continue;
+    // A failed first backup that still has parts is a unit of its own.
+    if (!row.part && partsOf(row, own).some(holdsData)) continue;
+    const ids = row.part ? [row.id] : unitOf(row, own).rows.map((other) => other.id);
+    for (const id of ids) gone.add(id);
+    picked.push(ids);
+  }
+  return picked;
 }
+
+/** The ids of pickUnits in one list. */
+export const pickExpired = (rows, keep, used) => [...new Set(pickUnits(rows, keep, used).flat())];
 
 /** The ids of the safety backups beyond the newest ones. used: ids that a running restore needs. */
 export function pickSafety(rows, used = new Set()) {
@@ -56,7 +91,10 @@ export function createRetention(context) {
   const { db, google } = context;
   const deleting = new Set();
 
-  const rowsOf = (serverId) => db.prepare('SELECT id, "trigger", state FROM backups WHERE server_id = ?').all(serverId);
+  const rowsOf = (serverId) =>
+    db
+      .prepare('SELECT id, "trigger", state, part, parent_id, selection, contents, problems FROM backups WHERE server_id = ?')
+      .all(serverId);
 
   /** A restore of this server, or from one of its backups onto any server. */
   const restoring = (serverId) =>
@@ -89,15 +127,30 @@ export function createRetention(context) {
   /** First the file, then the row. When the file cannot be deleted the row stays for next time. */
   async function remove(id) {
     const row = db.prepare('SELECT * FROM backups WHERE id = ?').get(id);
-    if (!row) return;
-    deleting.add(row.id);
+    if (!row) return true;
     try {
       if (row.state !== 'failed') await removeFile(row);
       db.prepare('DELETE FROM backups WHERE id = ?').run(row.id);
+      return true;
     } catch (error) {
       console.warn(`Old backup ${row.id} of server ${row.server_id} could not be deleted yet: ${error.message}`);
+      return false;
+    }
+  }
+
+  /**
+   * The ids of one unit, the first backup last. It stops at a file that cannot be deleted, so that
+   * the first backup never goes before its parts. While this runs, none of them is restored or
+   * tried again.
+   */
+  async function removeUnit(ids) {
+    for (const id of ids) deleting.add(id);
+    try {
+      for (const id of ids) {
+        if (!(await remove(id))) return;
+      }
     } finally {
-      deleting.delete(row.id);
+      for (const id of ids) deleting.delete(id);
     }
   }
 
@@ -105,19 +158,32 @@ export function createRetention(context) {
   async function afterBackup(serverId) {
     const { enabled, keep } = retentionOf(db, serverId);
     if (!enabled) return;
-    for (const id of pickExpired(rowsOf(serverId), keep)) {
-      // A restore may have started while the one before was deleted.
+    const tried = new Set();
+    for (;;) {
+      // Looked at again each time: a restore or a retry may have started while one was deleted.
       if (restoring(serverId)) return;
-      await remove(id);
+      const unit = pickUnits(rowsOf(serverId), keep, used()).find((ids) => !tried.has(ids.at(-1)));
+      if (!unit) return;
+      tried.add(unit.at(-1));
+      await removeUnit(unit);
     }
+  }
+
+  /** Whether a backup that is done counts as a new one: a part only when it made its unit whole. */
+  function counts(backupId) {
+    const row = db.prepare('SELECT server_id, part, parent_id FROM backups WHERE id = ?').get(backupId);
+    if (!row?.part) return true;
+    const rows = rowsOf(row.server_id);
+    const root = rows.find((other) => other.id === row.parent_id);
+    return root !== undefined && unitState(root, partsOf(root, rows)).complete;
   }
 
   /** Call after a safety backup that is done. */
   async function afterSafety(serverId) {
     for (const id of pickSafety(rowsOf(serverId))) {
-      if (!used().has(id)) await remove(id);
+      if (!used().has(id)) await removeUnit([id]);
     }
   }
 
-  return { afterBackup, afterSafety, deleting: (id) => deleting.has(id) };
+  return { afterBackup, afterSafety, counts, deleting: (id) => deleting.has(id) };
 }

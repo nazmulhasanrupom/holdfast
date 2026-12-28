@@ -24,9 +24,18 @@ const banner = (port) =>
     socket.once('close', () => finish(false));
   });
 
-/** Builds the image and starts one container on a random local port. Call remove() when done. */
-export async function startSshd(options = []) {
+/**
+ * Builds the image and starts one container on a random local port. Call remove() when done.
+ * add is {tag, run, more}: one more layer on the image, for a test that needs more on the server.
+ * more is further Dockerfile lines.
+ */
+export async function startSshd(options = [], add = null) {
   await exec('docker', ['build', '-q', '-t', IMAGE, import.meta.dirname], { timeout: 540_000 });
+  if (add) {
+    const build = exec('docker', ['build', '-q', '-t', add.tag, '-'], { timeout: 540_000 });
+    build.child.stdin.end(`FROM ${IMAGE}\nRUN ${add.run}\n${add.more ?? ''}\n`);
+    await build;
+  }
   const name = `smtest-${randomBytes(6).toString('hex')}`;
   const remove = () => {
     spawnSync('docker', ['rm', '-f', name], { timeout: 60_000 });
@@ -34,7 +43,7 @@ export async function startSshd(options = []) {
   };
   process.on('exit', remove);
   try {
-    await exec('docker', ['run', '-d', '--rm', '--name', name, '-p', '127.0.0.1::22', ...options, IMAGE]);
+    await exec('docker', ['run', '-d', '--rm', '--name', name, '-p', '127.0.0.1::22', ...options, add?.tag ?? IMAGE]);
     const { stdout } = await exec('docker', ['port', name, '22/tcp']);
     const port = Number(stdout.split('\n')[0].split(':').at(-1));
     const inside = async (script) => (await exec('docker', ['exec', name, 'sh', '-c', script])).stdout;

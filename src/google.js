@@ -259,6 +259,13 @@ export function createGoogle(context, { sleep = delay, timeoutMs = 30_000 } = {}
 
   const fileUrl = (id, query) => `${urls.api}/files/${encodeURIComponent(id)}${query}`;
 
+  /** Free bytes in the Drive of this server's connection, or null when it has no limit. */
+  async function freeSpace(serverId) {
+    const body = await readJson(await api(serverId, `${urls.api}/about?fields=storageQuota`));
+    const { limit, usage = 0 } = body.storageQuota ?? {};
+    return limit === undefined ? null : Math.max(0, Number(limit) - Number(usage));
+  }
+
   /** Metadata of a file or folder, or null when this account cannot see it. */
   async function getFile(who, fileId) {
     try {
@@ -511,6 +518,7 @@ export function createGoogle(context, { sleep = delay, timeoutMs = 30_000 } = {}
     exchangeCode: ({ code, verifier, redirectUri }) =>
       tokenRequest({ grant_type: 'authorization_code', code, code_verifier: verifier, redirect_uri: redirectUri }),
     account: async (token) => (await readJson(await api(token, `${urls.api}/about?fields=user(permissionId,emailAddress)`))).user,
+    freeSpace,
     findFolder,
     ensureFolder,
     getFile,

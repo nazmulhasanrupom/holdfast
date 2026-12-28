@@ -1,0 +1,76 @@
+<% const base = `/servers/${server.id}/backups`; %>
+<% const checkResult = check.running && !loginForm ? null : check.result; %>
+<% const jobRuns = Boolean(poll.state || older?.running); %>
+<%# A page that reloads by itself would wipe a half-typed password. %>
+<% const mayType = Boolean(loginForm) || (!check.running && !jobRuns); %>
+<% const lines = [...(checkResult?.lines ?? [])]; %>
+<% if (loginForm && !lines.some((entry) => entry.databaseId === loginForm.databaseId)) { lines.push({ status: 'problem', title: 'Database login', what: 'The login was not saved.', databaseId: loginForm.databaseId }); } %>
+<section class="card" aria-labelledby="check-title">
+  <h2 id="check-title">Backup check</h2>
+  <% if (check.running) { %>
+    <p class="verdict" role="status"<% if (!loginForm) { %> data-poll="<%= base %>/check/state" data-state="<%= check.seq %>:1"<% } %>><span class="status status-busy">Checking the server…</span></p>
+  <% } else if (!checkResult) { %>
+    <p>Not checked yet. The check looks whether a backup of the saved choice would work. It changes nothing on the server.</p>
+  <% } else { %>
+    <% const at = new Date(checkResult.at).toISOString(); %>
+    <p class="verdict">
+      <% if (checkResult.problems) { %><span class="status status-error">Not ready: <%= checkResult.problems %> <%= checkResult.problems === 1 ? 'problem' : 'problems' %></span>
+      <% } else if (checkResult.warnings) { %><span class="status status-warning">Ready, with warnings</span>
+      <% } else { %><span class="status status-ok">Ready to back up</span><% } %>
+    </p>
+    <p class="hint">Checked <time datetime="<%= at %>"><%= at.slice(0, 16).replace('T', ' ') %> UTC</time></p>
+    <% if (checkResult.problems) { %><p class="notice">You can still press "Back up now". What is listed below as missing will not be in the backup.</p><% } %>
+  <% } %>
+  <% if (lines.length) { %>
+  <ul class="checklist">
+    <% lines.forEach((entry, i) => { %>
+    <li>
+      <span class="status <%= { ok: 'status-ok', warning: 'status-warning', problem: 'status-error' }[entry.status] %>"><%= { ok: 'OK', warning: 'Warning', problem: 'Problem' }[entry.status] %></span><strong><%= entry.title %></strong>
+      <p><%= entry.what %></p>
+      <% if (entry.missing) { %><p>Missing from the backup: <%= entry.missing %></p><% } %>
+      <% if (entry.todo) { %><p class="hint">What to do: <%= entry.todo %></p><% } %>
+      <% if (entry.databaseId) { %>
+        <% const stored = saved.get(entry.databaseId); %>
+        <% const typed = loginForm?.databaseId === entry.databaseId; %>
+        <% const open = typed || (entry.askLogin && stored === undefined); %>
+        <% if (stored !== undefined || open || entry.status !== 'ok') { %>
+          <% if (!mayType) { %>
+            <p class="hint">The login can be changed when the running job is done.</p>
+          <% } else { %>
+            <% if (!open) { %><details><summary><%= stored === undefined ? 'Add login' : 'Change login' %></summary><% } %>
+            <form method="post" action="<%= base %>/login">
+              <input type="hidden" name="database" value="<%= entry.databaseId %>">
+              <div class="field">
+                <label for="db-user-<%= i %>">User name of the database</label>
+                <input id="db-user-<%= i %>" name="username" value="<%= typed ? loginForm.username : stored ?? '' %>" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="128" required>
+              </div>
+              <div class="field">
+                <label for="db-password-<%= i %>">Password of the database</label>
+                <input id="db-password-<%= i %>" name="password" type="password" autocomplete="new-password" maxlength="512">
+              </div>
+              <button class="button button-primary" type="submit">Test and save login</button>
+            </form>
+            <% if (!open) { %></details><% } %>
+            <% if (stored !== undefined) { %>
+            <form method="post" action="<%= base %>/login/remove">
+              <input type="hidden" name="database" value="<%= entry.databaseId %>">
+              <button class="button button-secondary" type="submit">Remove login</button>
+            </form>
+            <% } %>
+          <% } %>
+        <% } %>
+      <% } %>
+    </li>
+    <% }) %>
+  </ul>
+  <% } %>
+  <% if (!check.running) { %>
+    <% if (poll.state) { %>
+    <p class="hint">The check can run when the backup or restore is done.</p>
+    <% } else { %>
+    <form method="post" action="<%= base %>/check">
+      <button class="button button-secondary" type="submit">Check now</button>
+    </form>
+    <% } %>
+  <% } %>
+</section>
