@@ -113,6 +113,7 @@ A failed or partly done backup has a Retry button. Its text says what it does.
   inside a folder could not be read.
 
 A backup that was cut off starts again from zero: an archive is one stream, so it cannot be continued.
+A restore has its own Retry: see [Retry a restore](#retry-a-restore).
 
 ### The check before a backup
 
@@ -175,6 +176,20 @@ You can pick another server under "Restore to server".
 
 Make a fresh backup first. Restoring `/etc` onto a different machine can break its network or login.
 On shared hosting only sites are restored: see [Shared hosting](#shared-hosting-siteground).
+
+### Retry a restore
+
+A failed or partly done restore has a Retry button in the list of restores.
+It opens the restore page with the same choice, and only what did not come back is ticked.
+Holdfast notes each folder, volume and database that came back whole, also when the connection is lost.
+When it is not sure about an item, the item is restored again.
+
+- A database that came back whole is not ticked again, so newer data in it stays.
+- The whole backup file is sent to the server again.
+- The server name is typed again, as for any restore over a live server.
+- "Into a new folder" gets another new folder. A move asks for a typed database password again.
+- When a retry gets the rest back, the first restore shows "Done after retry".
+- For a restore from before this version it is not known what came back, so everything is ticked.
 
 ## Shared hosting (SiteGround)
 

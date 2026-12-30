@@ -40,30 +40,44 @@ export class MissingError extends Error {}
 class NothingToSave extends Error {}
 
 /** Collects the marked lines of stderr. Everything else there is noise from tools. */
-export function readReport(stderr, marker, problems, { step } = {}) {
+export function readReport(stderr, marker, problems, { step, done } = {}) {
   const report = { complete: false, refused: null, nothing: false, items: [], notes: [] };
   let rest = '';
   let more = 0;
   const clean = (text) => [...text.replace(/\p{Cc}/gu, ' ')].slice(0, MAX_LINE).join('');
+  const short = (text, head, tail) => {
+    const chars = [...text];
+    return chars.length <= head + tail + 1 ? text : `${chars.slice(0, head).join('')}…${chars.slice(-tail).join('')}`;
+  };
+  // A problem ends with its reason: long paths lose their middle, not the line its end.
+  const trouble = (text) => {
+    if ([...text].length <= MAX_LINE) return clean(text);
+    const parts = text.split(/(: | ‘|’| '|' )/);
+    const shorter = parts.map((part) => (part.includes('/') ? short(part, 30, 60) : part)).join('');
+    return clean(shorter === text ? text : short(shorter, 100, MAX_LINE - 101));
+  };
   // The channel's other listener needs Buffers, so no setEncoding here.
   const decoder = new StringDecoder('utf8');
   stderr.on('data', (chunk) => {
     const lines = (rest + decoder.write(chunk)).split('\n');
-    rest = lines.pop().slice(0, 8192);
+    rest = lines.pop().slice(0, 32768);
     for (const line of lines) {
       if (!line.startsWith(`${marker} `)) continue;
       const said = line.slice(marker.length + 1);
       const item = /^item ([fvd]) (\d+) (.+)$/s.exec(said);
+      // A restore says which of its items came back whole.
+      const whole = /^done ([fvd]) (\d+)$/.exec(said);
       if (said === 'complete') report.complete = true;
       else if (said === 'nothing') report.nothing = true;
       else if (said.startsWith('step ')) step?.(clean(said.slice(5)));
       else if (said.startsWith('note ')) {
         if (report.notes.length < MAX_PROBLEMS) report.notes.push(clean(said.slice(5)));
       }
+      else if (whole) done?.(whole[1], Number(whole[2]));
       else if (item) report.items.push({ kind: item[1], index: Number(item[2]), path: item[3] });
       else if (said.startsWith('refused ')) report.refused = clean(said.slice(8));
       else if (said.startsWith('problem ')) {
-        if (problems.length < MAX_PROBLEMS - 1) problems.push(clean(said.slice(8)));
+        if (problems.length < MAX_PROBLEMS - 1) problems.push(trouble(said.slice(8)));
         else {
           more += 1;
           problems[MAX_PROBLEMS - 1] = `And ${more} more.`;

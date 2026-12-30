@@ -212,8 +212,22 @@ export function backupsRoutes(context) {
       saved: new Map(logins.list(server.id).map((login) => [login.databaseId, login.username])),
       loginForm,
       older: imports.olderOf(server.id),
-      restores: db.prepare('SELECT * FROM restores WHERE server_id = ? ORDER BY id DESC LIMIT 10').all(server.id),
+      restores: restoreRows(server.id),
       bytes,
+    });
+  }
+
+  /** The last restores, each with its Retry: {href, done, reason}. */
+  function restoreRows(serverId) {
+    const shown = db.prepare('SELECT * FROM restores WHERE server_id = ? ORDER BY id DESC LIMIT 10').all(serverId);
+    return shown.map((row) => {
+      if (row.state !== 'failed' && row.state !== 'partial') return { ...row, retry: {} };
+      const plan = restores.retryOf(row.id);
+      const retry = plan.error
+        ? // Only the first restore says that a later one got everything back.
+          { done: Boolean(plan.done) && !row.retry_of, reason: plan.show ? plan.error : null }
+        : { href: `/servers/${plan.from}/backups/${plan.backup}/restore?retry=${row.id}` };
+      return { ...row, retry };
     });
   }
 

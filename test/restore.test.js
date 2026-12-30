@@ -11,13 +11,15 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { PassThrough } from 'node:stream';
 import { after, before, describe, test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { backupScript, newBackupMarker } from '../src/backup-script.js';
-import { RESTORING, SKIPPED_RESTORE } from '../src/backup.js';
+import { RESTORING, SKIPPED_RESTORE, readReport } from '../src/backup.js';
 import { BACKUP_RUNNING, cleanTarget } from '../src/restore.js';
 import { PREPARE, applyScript, receiveScript, verifyScript } from '../src/restore-script.js';
+import { shellQuote } from '../src/ssh.js';
 import { startApp } from './fixtures/app.js';
 import { dockerMissing, startSshd } from './fixtures/sshd/container.js';
 
@@ -356,7 +358,9 @@ async function restoreWith(command, archive, order) {
     .split('\n')
     .filter((line) => line.startsWith(`${marker} problem `))
     .map((line) => line.slice(marker.length + 9));
-  return { problems, log: applied.log };
+  // The items that came back whole, as f0, v1 or d0.
+  const whole = [...applied.log.matchAll(new RegExp(`^${marker} done ([fvd]) (\\d+)$`, 'gm'))].map((m) => m[1] + m[2]);
+  return { problems, whole, log: applied.log };
 }
 
 async function archiveOf(command, selection) {
@@ -466,7 +470,8 @@ describe('volumes are restored with their containers stopped', { skip: dockerMis
           { name: own, path: paths[own] },
         ],
       };
-      const { problems, log } = await restoreWith(command, archive, order);
+      const { problems, whole, log } = await restoreWith(command, archive, order);
+      assert.deepEqual(whole, ['v0', 'v1'], log);
       assert.deepEqual(problems, [
         `${data}: Database files cannot be put back while mixed with newer ones. Restore the database itself, or restore this volume into a new folder.`,
         `${own}: This volume belongs to Holdfast itself.`,
@@ -545,8 +550,8 @@ describe('databases go back into their containers', { skip: dockerMissing }, () 
     const client = spawn('docker', ['exec', pg, 'psql', '-U', 'owner', '-d', 'shop', '-c', 'SELECT pg_sleep(120)']);
     clients.push(client);
     await until(async () => assert.equal(await psql('owner', "SELECT count(*) FROM pg_stat_activity WHERE datname = 'shop'"), '1'));
-    const { problems, log } = await restoreWith(['env'], made, order([id]));
-    assert.deepEqual(problems, [], log);
+    const { problems, whole, log } = await restoreWith(['env'], made, order([id]));
+    assert.deepEqual([problems, whole], [[], ['d0']], log);
     assert.equal(await psql('shop', select), '1|kept\n2|also');
     assert.equal(await psql('owner', "SELECT to_regclass('newer') IS NULL"), 't');
     assert.equal(await psql('owner', "SELECT string_agg(datname, ',') FROM pg_database WHERE NOT datallowconn"), 'template0');
@@ -576,8 +581,8 @@ describe('databases go back into their containers', { skip: dockerMissing }, () 
     const archive = await archiveOf(['env'], { databases: list });
     await root(`USE shop; ${damage}; CREATE TABLE newer (x int)`);
     await user(`${damage}; CREATE TABLE newer (x int)`);
-    const { problems, log } = await restoreWith(['env'], archive, order(list));
-    assert.deepEqual(problems, [], log);
+    const { problems, whole, log } = await restoreWith(['env'], archive, order(list));
+    assert.deepEqual([problems, whole], [[], ['d0', 'd1']], log);
     assert.equal(await root(`USE shop; ${select}`), '1\tkept\n2\talso');
     assert.equal(await user(select), '1\tkept\n2\talso');
     assert.equal(await root('USE shop; SHOW TABLES'), 'notes');
@@ -589,3 +594,206 @@ describe('databases go back into their containers', { skip: dockerMissing }, () 
     assert.deepEqual(stopped.problems, [`Database not restored, the container is not running: ${limited}`]);
   });
 });
+
+test('a long problem line keeps its reason', async () => {
+  const long = (end) => `./var/www/${'n'.repeat(400)}/${end}`;
+  const stderr = new PassThrough();
+  const problems = [];
+  readReport(stderr, 'M', problems);
+  stderr.end(`M problem Not everything could be put back: tar: ${long('index.js')}: Cannot hard link to '${long('1d8e')}': No such file or directory\n`);
+  await delay(10);
+  assert.ok(problems[0].length <= 300, problems[0]);
+  assert.match(problems[0], /index\.js: Cannot hard link to '\.\/var\/www\/n+…n+\/1d8e': No such file or directory$/);
+});
+
+for (const [tar, image] of [['GNU', 'debian:stable-slim'], ['BusyBox', 'alpine:3']]) {
+  describe(`hard links to files that are not restored, with ${tar} tar`, { skip: dockerMissing }, () => {
+    const name = `smtest-${randomBytes(6).toString('hex')}`;
+    // The app runs the scripts with LC_ALL=C.
+    const command = ['docker', 'exec', '-i', '-e', 'LC_ALL=C', name];
+    const inside = async (script) => (await exec('docker', ['exec', name, 'sh', '-c', script])).stdout;
+    const remove = () => spawnSync('docker', ['rm', '-f', '-v', name], { timeout: 60_000 });
+    // BusyBox reports a chosen folder with [ or * in its name as not found, with or without links.
+    const [a, b, c, vol] = ['/srv/a', tar === 'GNU' ? '/srv/b [1].^$*&' : '/srv/b .^$&', '/srv/c', '/srv/vols/v1/_data'];
+    const at = (dir, file) => shellQuote(`${dir}/${file}`);
+    const names = [
+      'plain', 'with space', `it's "q"`, '[br]*?(x){y}', 'back\\slash', 'new\nline', 'tab\tx', 'ü ☃ বাংলা', '-dash', 'do$^.', 'x -> y', 'q link to z',
+    ];
+    let archive;
+
+    // Every file below the folders: name, mode, owner, time, number of names and content.
+    const snapshot = async (...dirs) => {
+      const out = await inside(`find ${dirs.map(shellQuote).join(' ')} -type f -exec sh -c 'for f; do
+        printf "%s|%s|" "$f" "$(stat -c "%a %u:%g %Y %h" "$f")"; cat "$f"; printf "\\036"; done' sh {} +`);
+      return out.split('\x1e').sort();
+    };
+    const content = (entries, from, to) =>
+      entries.map((e) => e.replace(from, to).replace(/\|[^|]*\|/, '|')).sort();
+    const same = async (one, other) => (await inside(`[ ${one} -ef ${other} ] && echo yes || echo no`)).trim() === 'yes';
+    const restore = async (order) => {
+      const done = await restoreWith(command, archive, order);
+      assert.equal(await inside(`find / /dev/shm -xdev -name '.server-manager-links*'`), '', 'no helper folder is left');
+      return done;
+    };
+    const folders = (...list) => list.map((dir) => ({ name: dir, path: dir }));
+    const reset = () =>
+      inside(`rm -rf /srv /dev/shm/far && mkdir -p ${[a, `${b}/sub`, c, vol].map(shellQuote).join(' ')}
+        i=0
+        for n in ${names.map(shellQuote).join(' ')}; do
+          i=$((i + 1))
+          printf 'content %s' $i >${shellQuote(a)}/"$n"
+          ln ${shellQuote(a)}/"$n" ${shellQuote(b)}/"l $n"
+        done
+        chown 1234:1234 ${at(a, 'plain')} && chmod 640 ${at(a, 'plain')} && touch -d '2020-01-02 03:04:05' ${at(a, 'plain')}
+        ln ${at(a, 'plain')} ${at(b, 'two')} && ln ${at(a, 'plain')} ${at(b, 'sub/far1')} && ln ${at(a, 'plain')} ${at(b, 'sub/far2')}
+        printf own >${at(b, 'own1')} && ln ${at(b, 'own1')} ${at(b, 'own2')} && ln ${at(b, 'own1')} ${at(c, 'from-b')}
+        ln ${at(a, 'with space')} ${at(c, 'from-a')}
+        ln ${at(a, 'plain')} ${at(vol, 'linked')} && printf v >${at(vol, 'own')}`);
+    let wanted;
+
+    before(async () => {
+      process.on('exit', remove);
+      await run(name, image, [], ['sleep', '600']);
+      await reset();
+      wanted = await snapshot(b);
+      archive = await archiveOf(command, { folders: [a, b, c, vol] });
+    });
+    after(() => {
+      remove();
+      process.removeListener('exit', remove);
+    });
+
+    const inPlaceOfB = async () => {
+      const { problems, log } = await restore({ mode: 'inplace', folders: folders(b) });
+      assert.deepEqual(problems, [], log);
+      // Content, mode, owner and time as before; only the number of names differs.
+      const strip = (entries) => entries.map((e) => e.replace(/ \d+\|/, '|'));
+      assert.deepEqual(strip(await snapshot(b)), strip(wanted));
+      assert.ok(await same(at(b, 'own1'), at(b, 'own2')), 'links inside stay links');
+      for (const other of ['two', 'sub/far1', 'sub/far2']) assert.ok(await same(at(b, 'l plain'), at(b, other)), other);
+    };
+
+    test('in place, the other folder is gone', async () => {
+      await reset();
+      await inside(`rm -rf ${shellQuote(a)} ${shellQuote(b)}`);
+      await inPlaceOfB();
+      assert.equal(await inside(`ls -A ${shellQuote(a)} 2>/dev/null || true`), '');
+    });
+
+    test('in place, the other folder has other content and stays as it is', async () => {
+      await reset();
+      await inside(`rm -rf ${shellQuote(b)} && cd ${shellQuote(a)} && for f in ./*; do rm "$f"; printf newer >"$f"; done`);
+      const before = await snapshot(a);
+      await inPlaceOfB();
+      assert.deepEqual(await snapshot(a), before);
+      assert.ok(!(await same(at(a, 'plain'), at(b, 'l plain'))));
+    });
+
+    test('a folder that is on another file system gets copies', async () => {
+      await reset();
+      await inside(`rm -rf ${at(b, 'sub')} && mkdir /dev/shm/far && ln -s /dev/shm/far ${at(b, 'sub')}`);
+      const { problems, log } = await restore({ mode: 'inplace', folders: folders(b) });
+      assert.deepEqual(problems, [], log);
+      assert.equal(await inside('cat /dev/shm/far/far1 /dev/shm/far/far2; stat -c "%a %u:%g %h" /dev/shm/far/far1'), 'content 1content 1640 1234:1234 2\n');
+    });
+
+    test('into a new folder, and two chosen folders around one that is not', async () => {
+      await reset();
+      const target = '/srv/new & [x]\\1';
+      const { problems, log } = await restore({ mode: 'folder', target, folders: folders(b) });
+      assert.deepEqual(problems, [], log);
+      assert.deepEqual(content(await snapshot(`${target}${b}`), target, ''), content(wanted, '', ''));
+      assert.ok(await same(at(target + b, 'l plain'), at(target + b, 'two')));
+      assert.ok(!(await same(at(a, 'plain'), at(target + b, 'two'))));
+      assert.equal(await inside(`ls -A ${shellQuote(`${target}/srv`)}`), `${b.slice(5)}\n`);
+
+      const both = '/srv/both';
+      assert.deepEqual((await restore({ mode: 'folder', target: both, folders: folders(a, c) })).problems, []);
+      assert.equal(await inside(`cat ${both}/srv/c/from-b ${both}/srv/c/from-a; ls ${both}/srv`), 'owncontent 2a\nc\n');
+      assert.ok(await same(`${both}/srv/c/from-a`, shellQuote(`${both}${a}/with space`)));
+    });
+
+    test('smart restore, in place and beside it', async () => {
+      await reset();
+      await inside(`rm -rf ${shellQuote(a)} ${shellQuote(b)} ${shellQuote(c)}`);
+      const steps = [
+        { kind: 'folders', text: 'Folders', folders: folders(b) },
+        { kind: 'aside', text: 'Beside', to: '/srv/side', folders: folders(c) },
+      ];
+      const { problems, log } = await restore({ mode: 'smart', folders: folders(b, c), plan: { steps } });
+      assert.deepEqual(problems, [], log);
+      assert.deepEqual(content(await snapshot(b), '', ''), content(wanted, '', ''));
+      assert.equal(await inside('cat /srv/side/srv/c/from-a /srv/side/srv/c/from-b'), 'content 2own');
+    });
+
+    test('a volume, also when its old data is set aside', async () => {
+      await reset();
+      // Stands in for Docker: one volume, used by a stopped database container when the file says so.
+      await inside(`mkdir -p /usr/local/bin && cat >/usr/local/bin/docker <<'E'
+#!/bin/sh
+case "$*" in
+  *Mountpoint*) cat /tmp/mountpoint ;;
+  'ps -a -q'*) [ -f /tmp/used ] && echo c1 ;;
+  *Config.Image*) echo postgres:16 ;;
+esac
+exit 0
+E
+chmod 755 /usr/local/bin/docker; rm -f /tmp/used; echo ${vol} >/tmp/mountpoint; rm -rf ${a}; printf changed >${vol}/own; rm ${vol}/linked`);
+      const order = { mode: 'inplace', volumes: [{ name: 'v1', path: vol }] };
+      assert.deepEqual((await restore(order)).problems, []);
+      assert.equal(await inside(`cat ${vol}/linked ${vol}/own; stat -c '%a %u:%g' ${vol}/linked`), 'content 1v640 1234:1234\n');
+      await inside(`touch /tmp/used; printf changed >${vol}/own`);
+      const { problems } = await restore({ ...order, cold: ['v1'] });
+      assert.match(problems.join('\n'), /^v1: No container was seen running on it/);
+      assert.equal(await inside(`cat ${vol}/linked ${vol}/own`), 'content 1v');
+      // A volume under another name than in the backup: every folder above its files is left out.
+      await inside(`rm /tmp/used; mkdir /srv/elsewhere; echo /srv/elsewhere >/tmp/mountpoint`);
+      assert.deepEqual((await restore(order)).problems, []);
+      assert.equal(await inside(`cat /srv/elsewhere/linked /srv/elsewhere/own; ls -A /srv/elsewhere`), 'content 1vlinked\nown\n');
+      await inside('rm /usr/local/bin/docker');
+    });
+
+    test('a target that this tar cannot name for sure is said, never guessed', async () => {
+      // BusyBox shows a tab and a newline in the target of a link as the same ?.
+      await reset();
+      await inside(`cd ${shellQuote(a)} && for n in 'q\tq' 'q\nq'; do n=$(printf "$n"); printf 'live' >"$n"; ln "$n" ${shellQuote(c)}/"$(printf %s "$n" | od -An -c | tr -d ' ')"; done`);
+      const other = await archiveOf(command, { folders: [a, c] });
+      await inside(`rm ${shellQuote(c)}/*`);
+      const marker = archive;
+      archive = other;
+      const { problems } = await restore({ mode: 'inplace', folders: folders(c) });
+      archive = marker;
+      if (tar === 'GNU') {
+        assert.deepEqual(problems, []);
+        assert.equal(await inside(`cat ${shellQuote(c)}/q*`), 'livelive');
+      } else {
+        assert.equal(problems.length, 1, problems.join('\n'));
+        assert.match(problems[0], /this tar cannot tell where their content is: 2, for example /);
+        assert.equal(await inside(`ls ${shellQuote(c)} | grep -c '^q' || true`), '0\n');
+      }
+    });
+
+    test('more than 10 errors are counted, and a long path keeps its reason', async () => {
+      await reset();
+      await inside(`cd ${shellQuote(b)} && for f in ./l*; do rm "$f"; mkdir -p "$f/full"; done`);
+      const { problems } = await restore({ mode: 'inplace', folders: folders(b) });
+      assert.equal(problems.length, 11, problems.join('\n'));
+      assert.equal(problems[10], 'Not everything could be put back: and 2 more errors.');
+      assert.match(problems[0], /could not be linked or copied: \/srv\/b/);
+
+      const deep = `${b}/${'d'.repeat(200)}/${'e'.repeat(200)}`;
+      await reset();
+      await inside(`mkdir -p ${shellQuote(deep)} && ln ${at(a, 'plain')} ${at(deep, 'deep.js')}`);
+      archive = await archiveOf(command, { folders: [a, b] });
+      await inside(`rm ${at(deep, 'deep.js')} && mkdir -p ${at(deep, 'deep.js/full')}`);
+      const { log } = await restore({ mode: 'inplace', folders: folders(b) });
+      const stderr = new PassThrough();
+      const shown = [];
+      readReport(stderr, /^(\S+) /m.exec(log)[1], shown);
+      stderr.end(log);
+      await delay(10);
+      assert.equal(shown.length, 1, log);
+      assert.match(shown[0], /could not be linked or copied: .*…d*e+\/deep\.js$/);
+    });
+  });
+}

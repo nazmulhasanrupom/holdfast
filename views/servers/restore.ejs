@@ -4,6 +4,8 @@
 <% const at = new Date(backup.created_at).toISOString(); %>
 <% const action = `${base}/${backup.id}/restore`; %>
 <% const smart = form.mode === 'smart'; %>
+<%# A retry shows only the way of the first restore. %>
+<% const way = retry?.mode; %>
 <% if (error) { %><p class="notice notice-error" role="alert"><%= error %></p><% } %>
 <% if (backup.trigger === 'import') { %><p class="notice notice-error">Only restore files that you trust. A backup can change everything on this server.</p><% } %>
 <% if (undoOf) { %>
@@ -13,6 +15,18 @@
 <% const stamp = (time) => new Date(time).toISOString().slice(0, 16).replace('T', ' ') + ' UTC'; %>
 <% if (unit.orphan) { %><p class="notice notice-error">This is a part of a deleted backup. It holds only what was missing there, not everything.</p><% } %>
 <% if (partOfAnother) { %><p class="notice notice-error">This is a part of another backup. It holds only what was missing there. Restore that backup too.</p><% } %>
+<% if (retry) { %>
+<div class="notice">
+  <p><strong>Retry of the restore of <time datetime="<%= retry.at %>"><%= retry.at.slice(0, 16).replace('T', ' ') %> UTC</time> on <%= to.name %>.</strong></p>
+  <% if (retry.unknown) { %><p>It is not known what came back in that restore, so it is all ticked. A ticked database is imported again and replaces newer data.</p><% } %>
+  <% if (retry.cameLabels.length) { %><p>Came back already: <%= retry.cameLabels.join(', ') %>.</p><% } else if (!retry.unknown) { %><p>Nothing came back yet.</p><% } %>
+  <p>Will be restored now: <%= retry.nowLabels.join(', ') %>.</p>
+  <p>The whole backup file is sent to the server again.</p>
+  <% if (way === 'folder') { %><p>The first folder is not empty any more, so a new folder is filled in.</p><% } %>
+  <% if (retry.typed) { %><p>Type the password of the database login again.</p><% } %>
+  <p><a href="<%= action %>">Restore in another way</a></p>
+</div>
+<% } %>
 <% if (unit.others.length) { %>
 <div class="notice">
   <% if (unit.first) { %>
@@ -26,8 +40,9 @@
   <% if (!unit.whole) { %><p>Even together they may not hold everything. See "Details" in the list of backups.</p><% } %>
 </div>
 <% } %>
+<% if (!retry || way === 'smart') { %>
 <section class="card">
-  <h2>Put everything back as it was</h2>
+  <h2><%= retry ? 'Put back what is left' : 'Put everything back as it was' %></h2>
   <dl class="facts gap">
     <% if (told?.name) { %><dt>Server</dt><dd><%= told.name %></dd><% } %>
     <% if (told?.host) { %><dt>Address</dt><dd><%= told.host %></dd><% } %>
@@ -38,7 +53,8 @@
     <dt>File</dt><dd><%= backup.file_name %></dd>
   </dl>
   <form class="check-form" method="get" action="<%= action %>">
-    <% if (servers.length > 1) { %>
+    <% if (retry) { %><input type="hidden" name="retry" value="<%= retry.id %>"><% } %>
+    <% if (servers.length > 1 && !retry) { %>
     <div class="field">
       <label for="to">Restore to server</label>
       <select id="to" name="to" data-autosubmit>
@@ -79,6 +95,12 @@
   <form method="post" action="<%= action %>">
     <input type="hidden" name="mode" value="smart">
     <input type="hidden" name="to" value="<%= to.id %>">
+    <% if (retry) { %>
+    <input type="hidden" name="retry" value="<%= retry.id %>">
+    <% for (const item of planned.folders) { %><input type="hidden" name="folder" value="<%= item.name %>"><% } %>
+    <% for (const item of planned.volumes) { %><input type="hidden" name="volume" value="<%= item.name %>"><% } %>
+    <% for (const id of planned.databases) { %><input type="hidden" name="database" value="<%= id %>"><% } %>
+    <% } %>
     <div class="field">
       <label for="smart-confirm">Type the server name, <%= to.name %></label>
       <input id="smart-confirm" name="confirm" value="<%= smart ? form.confirm : '' %>" autocomplete="off" autocapitalize="none" spellcheck="false"<% if (blocked) { %> disabled<% } %>>
@@ -89,16 +111,19 @@
     </div>
     <% if (blocked) { %><p class="hint" id="blocked"><%= blocked %></p><% } %>
     <div class="actions">
-      <button class="button button-primary" type="submit"<% if (blocked) { %> disabled aria-describedby="blocked"<% } %>>Put everything back</button>
+      <button class="button button-primary" type="submit"<% if (blocked) { %> disabled aria-describedby="blocked"<% } %>><%= retry ? 'Retry' : 'Put everything back' %></button>
       <a class="button button-secondary" href="<%= base %>">Cancel</a>
     </div>
   </form>
 </section>
+<% } %>
 
+<% if (!retry || way === 'folder' || way === 'inplace') { %>
 <section class="card">
-<details<% if (error && !smart && !move.source) { %> open<% } %>>
+<details<% if (retry || (error && !smart && !move.source)) { %> open<% } %>>
   <summary>Choose the items yourself</summary>
   <form method="post" action="<%= action %>">
+    <% if (retry) { %><input type="hidden" name="retry" value="<%= retry.id %>"><% } %>
     <% if (guessed) { %><p class="notice">This backup is older and did not record what it holds. The list shows what is selected now. Anything not in the backup is reported.</p><% } %>
     <% for (const [legend, name, items] of groups) { %>
       <% if (items.length) { %>
@@ -112,14 +137,17 @@
     <% } %>
     <fieldset class="checks">
       <legend>Where to</legend>
-      <label><input type="radio" name="mode" value="folder"<% if (form.mode !== 'inplace') { %> checked<% } %>>Into a new folder</label>
-      <label><input type="radio" name="mode" value="inplace"<% if (form.mode === 'inplace') { %> checked<% } %>>Back to the original place</label>
+      <% if (way !== 'inplace') { %><label><input type="radio" name="mode" value="folder"<% if (form.mode !== 'inplace') { %> checked<% } %>>Into a new folder</label><% } %>
+      <% if (way !== 'folder') { %><label><input type="radio" name="mode" value="inplace"<% if (form.mode === 'inplace') { %> checked<% } %>>Back to the original place</label><% } %>
     </fieldset>
+    <% if (way !== 'inplace') { %>
     <div class="field">
       <label for="target">New folder on the server</label>
       <input id="target" name="target" value="<%= form.target %>" autocapitalize="none" spellcheck="false">
       <p class="hint">It must not exist yet, or be empty. No container and no database is changed.</p>
     </div>
+    <% } %>
+    <% if (way !== 'folder') { %>
     <div class="notice notice-error">
       <p>Before you restore to the original place:</p>
       <ul>
@@ -139,17 +167,19 @@
       <label class="choice"><input type="checkbox" name="safety"<% if (form.safety || smart) { %> checked<% } %>>Make a safety backup first</label>
       <p class="hint">Original place only. So you can undo this restore. It needs time and space. The last 3 safety backups are kept.</p>
     </div>
+    <% } %>
     <div class="actions">
-      <button class="button button-primary" type="submit">Restore</button>
+      <button class="button button-primary" type="submit"><%= retry ? 'Retry' : 'Restore' %></button>
       <a class="button button-secondary" href="<%= base %>">Cancel</a>
     </div>
   </form>
 </details>
 </section>
-<% if (sources.length) { %>
+<% } %>
+<% if (sources.length && (!retry || way === 'move')) { %>
 <% const moved = Boolean(move.source || move.confirm); %>
 <section class="card">
-<details<% if (error && moved) { %> open<% } %>>
+<details<% if (retry || (error && moved)) { %> open<% } %>>
   <summary>Move a site to another place</summary>
   <p>The files and the database of one site go into another site folder, on <strong><%= to.name %></strong>. To move to another server, choose it above under "Restore to server".</p>
   <ul>
@@ -161,6 +191,7 @@
   <form method="post" action="<%= action %>">
     <input type="hidden" name="mode" value="move">
     <input type="hidden" name="to" value="<%= to.id %>">
+    <% if (retry) { %><input type="hidden" name="retry" value="<%= retry.id %>"><% } %>
     <fieldset class="checks">
       <legend>From the backup of <%= server.name %></legend>
       <% sources.forEach((site, i) => { %>
@@ -210,7 +241,7 @@
       <p class="hint">Of the target folder and the target database, so you can undo the move.</p>
     </div>
     <div class="actions">
-      <button class="button button-primary" type="submit">Move the site</button>
+      <button class="button button-primary" type="submit"><%= retry ? 'Retry' : 'Move the site' %></button>
       <a class="button button-secondary" href="<%= base %>">Cancel</a>
     </div>
   </form>

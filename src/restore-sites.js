@@ -273,7 +273,7 @@ s_load() {
   step "Importing the database of the site $2."
   dump=$(member "databases/mysql-site-$2.sql") || return
   me=$("$client" "$use" $NET --database="$db" -N -B -e 'SELECT CURRENT_USER()' </dev/null 2>/dev/null)
-  rm -f -- "$T/definers"
+  rm -f -- "$T/definers" "$T/cut"
   did=1
   sql "$dump" | ME="$me" CHANGED="$T/definers" LC_ALL=C awk "$DEFINER_AWK" |
     "$client" "$use" $NET --binary-mode --database="$db" >/dev/null 2>"$T/err"
@@ -289,6 +289,7 @@ s_load() {
     else problem "The import stopped at the first error, so this database may be only partly restored. No safety backup was made."; fi
     return
   fi
+  [ -e "$T/cut" ] || whole=1
   [ ! -s "$T/definers" ] || note "Triggers, views or routines of the site $2 belonged to another database user. They now belong to the user of this login."
   sql "$dump" | sed -n -e 's/^DROP TABLE IF EXISTS ` + BQ + String.raw`\(.*\)` + BQ + String.raw`;$/\1/p' -e 's/^\/\*!50001 DROP VIEW IF EXISTS ` + BQ + String.raw`\(.*\)` + BQ + String.raw`\*\/;$/\1/p' >"$T/tables"
   "$client" "$use" $NET --database="$db" -N -B -e 'SHOW TABLES' </dev/null 2>/dev/null | grep -Fxv -f "$T/tables" >"$T/others"
@@ -427,7 +428,8 @@ move_apply() {
     did=1
     strip=$(printf '%s' "$SRC" | awk -F/ '{ print NF }')
     keep=''
-    unpack "$FOLDER" "$strip" "$SRC" || problem "Check the files in $FOLDER."
+    spoiled=''
+    unpack "$FOLDER" "$strip" "$SRC" || { spoiled=1; problem "Check the files in $FOLDER."; }
     keep=--keep-directory-symlink
     # Root puts the files in for the owner of the folder.
     if [ "$(id -u)" = 0 ]; then
@@ -445,8 +447,13 @@ move_apply() {
         return
       fi
     fi
+    [ -n "$spoiled" ] || finished f 0
   fi
-  [ -z "$2" ] || s_load "$D/a" "$1" "$3"
+  if [ -n "$2" ]; then
+    whole=''
+    s_load "$D/a" "$1" "$3"
+    [ -z "$whole" ] || finished d 0
+  fi
 }
 `;
 

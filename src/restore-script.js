@@ -1,6 +1,7 @@
 // The remote half of a restore: POSIX sh scripts that receive, check and apply an archive.
 // Every value goes through shellQuote. Reports go to stderr behind a random marker.
 import { CONTAINER_FACTS, LOGIN_SH, MYSQL_NEEDS, POSTGRES_NEEDS } from './backup-script.js';
+import { LINKS, LIST } from './restore-links.js';
 import { moveReady, siteRestoreShell } from './restore-sites.js';
 import { SITE_NAME, siteShell } from './sites.js';
 import { shellQuote } from './ssh.js';
@@ -126,6 +127,8 @@ cat >"$A"
 
 const COMMON = String.raw`
 problem() { printf '%s problem %s\n' "$M" "$1" >&2; }
+# finished <f|v|d> <number>: this item of the order came back whole.
+finished() { printf '%s done %s %s\n' "$M" "$1" "$2" >&2; }
 refused() { printf '%s refused %s\n' "$M" "$1" >&2; exit 5; }
 gnu=''
 if tar --version 2>/dev/null | grep -q 'GNU tar'; then gnu=1; fi
@@ -210,12 +213,11 @@ export function verifyScript(dir, size, { folders = [], volumes = [], databases 
     `M=${shellQuote(marker)}`,
     head(dir),
     COMMON,
+    LIST,
     String.raw`
 [ "` + SIZE + String.raw`" = ` + Number(size) + String.raw` ] || refused 'The backup did not arrive whole on the server.'
 gzip -t "$A" >/dev/null 2>&1 || refused 'The backup file is damaged.'
-quoting=''
-[ -z "$gnu" ] || quoting='--quoting-style=literal'
-tar $quoting -tzf "$A" >"$T/list" 2>/dev/null || refused 'The backup file could not be read.'
+list_archive || refused 'The backup file could not be read.'
 # The description of the backup is not part of the data: it is never unpacked.
 if [ "$(head -n 1 "$T/list")" = server-manager/manifest.json ]; then
   LC_ALL=C awk 'index($0, "server-manager/") != 1' "$T/list" >"$T/data" && mv "$T/data" "$T/list" ||
@@ -322,11 +324,12 @@ keys_back() {
 
 ssh_old=''
 ssh_ok() { s=$(command -v sshd) || s=/usr/sbin/sshd; [ -x "$s" ] && "$s" -t >/dev/null 2>&1; }
-ssh_keep() { if ssh_ok && cp -a /etc/ssh "$T/ssh.old" 2>/dev/null; then ssh_old=1; fi; }
+ssh_keep() { reverted=''; if ssh_ok && cp -a /etc/ssh "$T/ssh.old" 2>/dev/null; then ssh_old=1; fi; }
 ssh_check() {
   [ -n "$ssh_old" ] || return 0
   ssh_old=''
   ssh_ok && return 0
+  reverted=1
   aside=/etc/ssh.from-backup-$STAMP
   if mv /etc/ssh "$aside" && cp -a "$T/ssh.old" /etc/ssh; then
     problem "The SSH settings from the backup do not work here, so the old /etc/ssh was put back. The ones from the backup are in $aside."
@@ -380,37 +383,56 @@ up_check() {
 const composeArgs = ({ project, workingDir, files }) =>
   ['-p', project, '--project-directory', workingDir, ...files.flatMap((file) => ['-f', file]), 'up', '-d'];
 
-const wants = (folders) =>
-  folders.flatMap(({ name, path }) =>
+// <f|v|d><number> says which item of the order a member belongs to, for finished().
+const wants = (folders, all) =>
+  folders.flatMap(({ name, path }) => {
+    const tag = `f${all.findIndex((f) => f.name === name)}`;
     // The chosen item may be a link to the folder: it goes back too.
-    [...new Set([path, name])].map((value) => `want ${shellQuote(value)}`),
-  );
+    return [...new Set([path, name])].map(
+      (value) => `want ${tag} ${shellQuote(value)}${value === path ? ` || lost ${tag}` : ''}`,
+    );
+  });
 
 /** The commands that put folders back to their place, keeping the server reachable. */
-function inPlace(folders) {
+function inPlace(folders, all) {
   if (!folders.length) return [];
-  const etc = folders.some(({ name, path }) => [name, path].some((at) => /^\/etc(\/ssh(\/.*)?)?$/.test(at)));
-  return ['INTO=/', ...wants(folders), 'keys_remember', ...(etc ? ['ssh_keep'] : []), 'unpack_list', 'ssh_check', 'keys_back'];
+  const ssh = folders.filter(({ name, path }) => [name, path].some((at) => /^\/etc(\/ssh(\/.*)?)?$/.test(at)));
+  // When the old SSH settings were put back, what holds them did not come back whole.
+  const undone = ssh.map(({ name }) => `f${all.findIndex((f) => f.name === name)}`).join(' ');
+  return [
+    'INTO=/',
+    ...wants(folders, all),
+    'keys_remember',
+    ...(ssh.length ? ['ssh_keep'] : []),
+    'unpack_list',
+    'ssh_check',
+    'keys_back',
+    ssh.length ? `report_whole \${reverted:+${undone}}` : 'report_whole',
+  ];
 }
 
 /** The commands of a plan, in its order. */
-function smartLines(steps, cold, sites) {
+function smartLines(steps, cold, sites, { folders = [], volumes = [], databases = [] }) {
   const lines = [];
   const say = (text) => lines.push(`step ${shellQuote(text)}`);
   const call = (name, ...args) => lines.push([name, ...args.map(shellQuote)].join(' '));
   for (const step of steps) {
     say(step.text);
-    if (step.kind === 'folders') lines.push(...inPlace(step.folders));
+    if (step.kind === 'folders') lines.push(...inPlace(step.folders, folders));
     else if (step.kind === 'aside') {
       // Never unpacked over / when the side folder cannot be made.
       lines.push(
         `if mkdir -p ${shellQuote(step.to)} && chmod 700 ${shellQuote(step.to)}; then`,
         `INTO=${shellQuote(step.to)}`,
-        ...wants(step.folders),
+        ...wants(step.folders, folders),
         'unpack_list',
+        'report_whole',
         `else problem ${shellQuote(`The folder could not be made: ${step.to}`)}; fi`,
       );
-    } else if (step.kind === 'volume') call('volume_back', step.name, step.path ?? '', step.database ? '1' : '', cold.includes(step.name) ? '1' : '');
+    } else if (step.kind === 'volume') {
+      const at = volumes.findIndex((v) => v.name === step.name);
+      call(`each v ${at} volume_back`, step.name, step.path ?? '', step.database ? '1' : '', cold.includes(step.name) ? '1' : '');
+    }
     else if (step.kind === 'start') {
       lines.push(
         `docker start ${shellQuote(step.name)} >/dev/null 2>"$T/err" || problem ${shellQuote(`The container could not be started: ${step.name}`)}`,
@@ -425,9 +447,10 @@ function smartLines(steps, cold, sites) {
     } else if (step.kind === 'database') {
       const db = dumpMember(step.id);
       if (!db) continue;
+      const each = `each d ${databases.indexOf(step.id)}`;
       if (db.where === 'site') {
         const site = sites.find((s) => s.name === db.container);
-        if (site) lines.push(siteCall('site_import', site, databaseName(db)));
+        if (site) lines.push(`${each} ${siteCall('site_import', site, databaseName(db))}`);
         continue;
       }
       let box = shellQuote(db.container);
@@ -436,7 +459,7 @@ function smartLines(steps, cold, sites) {
         lines.push(`[ -n "$found" ] || found=${box}`);
         box = '"$found"';
       }
-      lines.push(`${db.kind}_back ${box} ${shellQuote(db.file)} ${shellQuote(databaseName(db))}`);
+      lines.push(`${each} ${db.kind}_back ${box} ${shellQuote(db.file)} ${shellQuote(databaseName(db))}`);
     } else if (step.kind === 'compose-up') call('compose_up', step.project, ...composeArgs(step));
     else if (step.kind === 'check') {
       lines.push('sleep 3');
@@ -467,16 +490,114 @@ const APPLY = String.raw`
 [ -f "$A" ] && [ -f "$T/list" ] || refused 'The backup is no longer in the temporary folder.'
 did=''
 keep=--keep-directory-symlink
+reverted=''
 : >"$T/members"
+: >"$T/tags"
+: >"$T/whole"
 
-want() { if m=$(member "$1"); then printf '%s\n' "$m" >>"$T/members"; fi; }
-want_volume() { if m=$(volume_path "$1" "$2"); then printf '%s\n' "$m" >>"$T/members"; fi; }
+# want <item> <path>, want_volume <item> <name> <path>: what the next unpack_list takes.
+taken() { printf '%s\n' "$2" >>"$T/members"; printf '%s %s\n' "$1" "$2" >>"$T/tags"; }
+want() { m=$(member "$2") && taken "$1" "$m"; }
+want_volume() { m=$(volume_path "$2" "$3") && taken "$1" "$m"; }
+lost() { printf '%s \n' "$1" >>"$T/tags"; }
+
+# each <f|v|d> <number> <command>...: the command sets whole when its item came back whole.
+each() {
+  kind=$1; at=$2; shift 2
+  whole=''
+  "$@"
+  [ -z "$whole" ] || finished "$kind" "$at"
+}
+
+# report_whole [item]...: says which items of the last unpack_list are whole, except these.
+report_whole() {
+  while IFS= read -r t; do
+    case " $* " in *" $t "*) continue ;; esac
+    finished "$` + '{t%"${t#?}"}' + String.raw`" "$` + '{t#?}' + String.raw`"
+  done <"$T/whole"
+  : >"$T/whole"
+}
+
+# Which items of $T/tags are whole after a call of unpack. A tar that was cut off finishes nothing,
+# and neither does an error that cannot be matched to an item for sure.
+# whole_items <1: unpack failed>
+whole_items() {
+  all=''
+  : >"$T/why"
+  : >"$T/unsure"
+  if [ -n "$1" ]; then
+    # GNU tar goes on after an error about one file and ends with 2. BusyBox may stop at it.
+    [ "$rc" = 0 ] || { [ -n "$gnu" ] && [ "$rc" = 2 ] && [ -s "$T/shown" ]; } || all=1
+    [ ! -e "$T/shown" ] || cp -- "$T/shown" "$T/why"
+    [ "$unknown" = 0 ] || grep "$SEP$" "$T/outside" >"$T/unsure"
+  fi
+  ALL=$all B=$base LC_ALL=C awk '
+    BEGIN { for (i = 128; i < 256; i++) code[sprintf("%c", i)] = i; all = ENVIRON["ALL"] != "" }
+    # A name as GNU tar writes it in a message; octal as in the C locale.
+    function shown(s, octal,  i, c, out) {
+      for (i = 1; i <= length(s); i++) {
+        c = substr(s, i, 1)
+        if (c == "\\" || c == ":") out = out "\\"
+        if (octal && (c in code)) out = out sprintf("\\%03o", code[c])
+        else out = out c
+      }
+      return out
+    }
+    function under(name, m) { return name == m || index(name, m "/") == 1 }
+    function about(line, s) { return index(line, "tar: " s ": ") == 1 || index(line, "tar: " s "/") == 1 }
+    FILENAME == ARGV[1] {
+      i = index($0, " ")
+      n++
+      tag[n] = substr($0, 1, i - 1)
+      path[n] = substr($0, i + 1)
+      if (path[n] == "") bad[tag[n]] = 1
+      next
+    }
+    FILENAME == ARGV[2] {
+      found = 0
+      linked = "could not be linked or copied: " ENVIRON["B"] "/"
+      for (i = 1; i <= n; i++) {
+        if (path[i] == "") continue
+        if (index($0, linked) == 1) { m = path[i]; sub(/^\.\//, "", m); hit = under(substr($0, length(linked) + 1), m) }
+        else hit = about($0, shown(path[i], 0)) || about($0, shown(path[i], 1))
+        if (hit) { bad[tag[i]] = 1; found = 1 }
+      }
+      if (!found || /No space left|Quota exceeded|Wrote only/) all = 1
+      next
+    }
+    {
+      name = substr($0, 1, index($0, "\002") - 1)
+      for (i = 1; i <= n; i++) if (path[i] != "" && under(name, path[i])) bad[tag[i]] = 1
+    }
+    END {
+      if (all) exit
+      for (i = 1; i <= n; i++) if (!(tag[i] in bad) && !said[tag[i]]++) print tag[i]
+    }' "$T/tags" "$T/why" "$T/unsure" >"$T/whole"
+}
 
 # unpack <folder> <leading parts to drop> <member>...
 unpack() {
   into=$1; strip=$2; shift 2
-  if [ -n "$gnu" ]; then
-    tar -xzf "$A" -C "$into" -p --numeric-owner $keep --no-unquote \
+  base=$` + '{into%/}' + String.raw`
+  far=''
+  unknown=0
+  : >"$T/unlinked"
+  if links_outside "$@"; then
+    far=1
+    k=$(cat "$T/first")
+    if ! link_folder "$(shift $((k - 1)); below "$1")"; then
+      problem "Not everything could be put back: no folder could be made for files with more than one name."
+      rc=1
+      rm -f -- "$T/shown"
+      return 1
+    fi
+  fi
+  if [ -n "$far" ] && [ -n "$gnu" ]; then
+    unpack_far "$@"
+  elif [ -n "$far" ]; then
+    unpack_far_busybox "$@"
+  elif [ -n "$gnu" ]; then
+    tar -xzf "$A" --no-unquote -C "$into" -p --numeric-owner $keep \
       --strip-components="$strip" -- "$@" >/dev/null 2>"$T/tarerr"
   else
     # BusyBox reads names as patterns.
@@ -486,15 +607,36 @@ unpack() {
     tar -xzf "$A" -C "$into" --numeric-owner --strip-components "$strip" -- "$@" >/dev/null 2>"$T/tarerr"
   fi
   rc=$?
-  [ "$rc" != 0 ] || return 0
-  grep -v -e 'previous errors' -e 'emoving leading' -e 'in the future' "$T/tarerr" | head -n 10 >"$T/shown"
-  while IFS= read -r line; do problem "Not everything could be put back: $line"; done <"$T/shown"
-  [ -s "$T/shown" ] || problem "Some files could not be put back."
+  if [ -n "$far" ]; then
+    # A link from the helper folder fails across file systems: then it is copied below.
+    helped='Cannot hard link to .*\.server-manager-links\.'
+    if [ -z "$gnu" ] || grep -q "$helped" "$T/tarerr"; then link_outside; fi
+    if grep -q "$helped" "$T/tarerr"; then
+      grep -v "$helped" "$T/tarerr" >"$T/shown"; mv "$T/shown" "$T/tarerr"
+      grep -q -v -e 'previous errors' -e 'emoving leading' -e 'in the future' "$T/tarerr" || rc=0
+    fi
+    drop_links
+    unknown=$(grep -c "$SEP$" "$T/outside")
+    if [ "$unknown" != 0 ]; then
+      first=$(grep "$SEP$" "$T/outside" | head -n 1 | cut -d "$SEP" -f 1)
+      problem "Files with more than one name not restored, as this tar cannot tell where their content is: $unknown, for example $first"
+    fi
+  fi
+  [ "$rc" != 0 ] || [ -s "$T/unlinked" ] || [ "$unknown" != 0 ] || return 0
+  : >"$T/shown"
+  [ "$rc" = 0 ] || grep -v -e 'previous errors' -e 'emoving leading' -e 'in the future' "$T/tarerr" >"$T/shown"
+  sed 's/^/could not be linked or copied: /' "$T/unlinked" >>"$T/shown"
+  total=$(wc -l <"$T/shown" | tr -d ' ')
+  head -n 10 "$T/shown" >"$T/first-lines"
+  while IFS= read -r line; do problem "Not everything could be put back: $line"; done <"$T/first-lines"
+  [ "$total" -le 10 ] || problem "Not everything could be put back: and $((total - 10)) more errors."
+  [ "$total" != 0 ] || [ "$rc" = 0 ] || problem "Some files could not be put back."
   return 1
 }
 
 # Unpacks the listed members, leaving out those inside another listed one.
 unpack_list() {
+  : >"$T/whole"
   sort -u "$T/members" >"$T/sorted"
   set --
   while IFS= read -r p; do
@@ -506,9 +648,11 @@ unpack_list() {
     [ -n "$inside" ] || set -- "$@" "$p"
   done <"$T/sorted"
   : >"$T/members"
-  [ $# = 0 ] && return 0
-  did=1
-  unpack "$INTO" 0 "$@"
+  if [ $# != 0 ]; then
+    did=1
+    if unpack "$INTO" 0 "$@"; then whole_items ''; else whole_items 1; fi
+  fi
+  : >"$T/tags"
 }
 `;
 
@@ -587,7 +731,8 @@ volume_swap() {
     if serves "$c"; then good=1; else good=''; break; fi
   done
   if [ -n "$good" ]; then
-    rm -rf -- "$aside" || problem "$1: The old data could not be deleted. It is on the server in $aside"
+    if rm -rf -- "$aside"; then whole=1
+    else problem "$1: The old data could not be deleted. It is on the server in $aside"; fi
   else
     problem "$1: No container was seen running on it, so the data that was there before is kept on the server in $aside"
   fi
@@ -645,7 +790,7 @@ volume_back() {
   if [ "$(basename "$mp")" = "$(basename "$m")" ]; then into=$(dirname "$mp"); strip=$((strip - 1)); fi
   if [ -n "$swap" ]; then volume_swap "$1" "$mp" "$into" "$strip" "$m"; return; fi
   did=1
-  unpack "$into" "$strip" "$m"
+  if unpack "$into" "$strip" "$m"; then whole=1; fi
   start_stopped
 }
 `;
@@ -670,7 +815,8 @@ running() {
   return 1
 }
 
-sql() { tar -xzOf "$A" -- "$1" 2>/dev/null; }
+# $T/cut says that a dump was not read to its end.
+sql() { tar -xzOf "$A" -- "$1" 2>/dev/null || : >"$T/cut"; }
 
 # A login inside a container: saved, root or user. On the server, opt holds the option to use.
 my_run() {
@@ -739,11 +885,13 @@ mysql_back() {
     return 0
   fi
   did=1
+  rm -f -- "$T/cut"
   { cat "$T/drops"; sql "$dump"; if [ -n "$full" ]; then printf '\nFLUSH PRIVILEGES;\n'; fi; } |
     my_run "$as" --force >/dev/null 2>"$T/err"
   rc=$?
   grep '^ERROR' "$T/err" | sed -e 's/\( at line [0-9]*\):.*/\1/' -e "$QUOTED" >"$T/errors"
   report "$3" "$rc"
+  [ "$rc$count" != 00 ] || [ -e "$T/cut" ] || whole=1
 }
 
 # way is empty for the login as before, or tcp or socket for the saved one.
@@ -808,6 +956,7 @@ postgres_back() {
     fi
   fi
   did=1
+  rm -f -- "$T/cut"
   # FORCE ends the open connections of a database and lets none in while it is dropped.
   if [ "$version" -ge 130000 ]; then
     sql "$dump" | LC_ALL=C awk '/^COPY .* FROM stdin;$/ { copy = 1 }
@@ -823,6 +972,7 @@ postgres_back() {
     grep -v -E 'ERROR:  current (user|role) cannot be dropped|ERROR:  role .* already exists$|ERROR:  cannot drop role .* required by the database system$' |
     sed -e 's/^psql:[^ ]*:[0-9][0-9]*: //' -e "$QUOTED" >"$T/errors"
   report "$3" "$rc"
+  [ "$rc$count" != 00 ] || [ -e "$T/cut" ] || whole=1
 }
 `;
 
@@ -846,13 +996,14 @@ export function applyScript(dir, order, marker) {
     'umask 022',
     "stopped=''",
     inplace
-      ? 'cleanup() { start_stopped; ssh_check; keys_back; [ -z "${TMPCFG:-}" ] || rm -f -- "$TMPCFG"; rm -rf -- "$T"; }'
-      : 'cleanup() { rm -rf -- "$T"; }',
+      ? 'cleanup() { start_stopped; ssh_check; keys_back; [ -z "${TMPCFG:-}" ] || rm -f -- "$TMPCFG"; drop_links; rm -rf -- "$T"; }'
+      : 'cleanup() { drop_links; rm -rf -- "$T"; }',
     'trap cleanup EXIT',
     "trap 'exit 130' INT TERM",
     ...(inplace ? [LOGIN_SH] : []),
     ...(logins ? ['umask 077', 'read_logins', 'exec </dev/null', 'umask 022'] : []),
     COMMON,
+    LINKS,
     APPLY,
   ];
   const dumps = databases.map(dumpMember).filter(Boolean);
@@ -876,28 +1027,35 @@ export function applyScript(dir, order, marker) {
         ...(safety ? ['echo 1 >"$D/safety"'] : []),
         ['move_apply', ...[move.name, move.hasDatabase ? '1' : '', name].map(shellQuote)].join(' '),
       );
-    } else if (mode === 'smart') lines.push(SMART, ...smartLines(order.plan.steps, cold, sites));
+    } else if (mode === 'smart') lines.push(SMART, ...smartLines(order.plan.steps, cold, sites, order));
     else {
-      lines.push(...inPlace(folders));
-      for (const { name, path } of volumes) {
-        lines.push(`volume_back ${shellQuote(name)} ${shellQuote(path ?? '')} '' ${cold.includes(name) ? 1 : "''"}`);
-      }
-      for (const db of dumps) {
+      lines.push(...inPlace(folders, folders));
+      volumes.forEach(({ name, path }, i) => {
+        lines.push(`each v ${i} volume_back ${shellQuote(name)} ${shellQuote(path ?? '')} '' ${cold.includes(name) ? 1 : "''"}`);
+      });
+      databases.forEach((id, i) => {
+        const db = dumpMember(id);
+        if (!db) return;
         const site = db.where === 'site' && sites.find((s) => s.name === db.container);
-        if (site) lines.push(siteCall('site_import', site, databaseName(db)));
-        else if (db.where !== 'site') lines.push(`${db.kind}_back ${shellQuote(db.container)} ${shellQuote(db.file)} ${shellQuote(databaseName(db))}`);
-      }
+        if (site) lines.push(`each d ${i} ${siteCall('site_import', site, databaseName(db))}`);
+        else if (db.where !== 'site') lines.push(`each d ${i} ${db.kind}_back ${shellQuote(db.container)} ${shellQuote(db.file)} ${shellQuote(databaseName(db))}`);
+      });
     }
   } else {
     lines.push(
       `G=${shellQuote(target)}`,
       system,
       INTO_FOLDER,
-      ...wants(folders),
+      ...wants(folders, folders),
     );
-    for (const { name, path } of volumes) lines.push(`want_volume ${shellQuote(name)} ${shellQuote(path ?? '')}`);
-    for (const db of dumps) lines.push(`want ${shellQuote(db.file)}`);
-    lines.push('INTO=$G', 'unpack_list');
+    volumes.forEach(({ name, path }, i) => {
+      lines.push(`want_volume v${i} ${shellQuote(name)} ${shellQuote(path ?? '')} || lost v${i}`);
+    });
+    databases.forEach((id, i) => {
+      const db = dumpMember(id);
+      if (db) lines.push(`want d${i} ${shellQuote(db.file)} || lost d${i}`);
+    });
+    lines.push('INTO=$G', 'unpack_list', 'report_whole');
   }
   lines.push(`[ -n "$did" ] || printf '%s nothing\\n' "$M" >&2`, `printf '%s complete\\n' "$M" >&2`, 'exit 0');
   return lines.join('\n');

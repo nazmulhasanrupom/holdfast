@@ -4,6 +4,7 @@ import { MissingError, RESTORING, candidatesOf, cleanFolder, readReport, savedSe
 import { newBackupMarker } from './backup-script.js';
 import { GoogleError } from './google.js';
 import { isDatabase, planItems, planRestore } from './restore-plan.js';
+import { neverPutBack, retryPlan } from './restore-retry.js';
 import {
   PREPARE,
   applyScript,
@@ -26,6 +27,7 @@ const RESERVE = 100 * 1024 * 1024;
 
 export const BACKUP_RUNNING = 'A backup of this server is running. Wait for it to finish.';
 export const NOTHING_TICKED = 'Tick at least one thing to restore.';
+const NOT_THIS_RETRY = 'This is not a retry of that restore. Reload the page and try again.';
 const RESTARTED = 'The app restarted during this restore. Check the server.';
 const UNCHANGED = 'Nothing was changed on the server.';
 const APPLY_LOST =
@@ -183,11 +185,30 @@ export function createRestores(context) {
     })();
   }
 
+  const sharedOf = (server) => Boolean(server?.info && JSON.parse(server.info).shared);
+
+  /** What a retry of this restore does, or the plain reason why there is none. See retryPlan. */
+  function retryOf(restoreId) {
+    const row = db.prepare('SELECT * FROM restores WHERE id = ?').get(restoreId);
+    if (!row) return { error: 'This restore no longer exists.' };
+    const rows = db.prepare('SELECT * FROM restores WHERE server_id = ?').all(row.server_id);
+    const found = row.backup_id ? db.prepare('SELECT * FROM backups WHERE id = ?').get(row.backup_id) : null;
+    const backup = found && !context.retention.deleting(found.id) ? found : null;
+    let never = null;
+    if (backup && row.mode === 'smart') {
+      const server = db.prepare('SELECT * FROM servers WHERE id = ?').get(row.server_id);
+      const manifest = backup.manifest ? JSON.parse(backup.manifest) : null;
+      never = neverPutBack(restorableItems(db, backup), manifest, sharedOf(server));
+    }
+    return retryPlan(row, rows, { backup, busy: jobs.has(row.server_id) || backups.running(row.server_id), never });
+  }
+
   /**
    * Never throws: returns { id } or { error }. from is the server that the backup belongs to;
-   * only "smart" may put it on another one.
+   * only "smart" may put it on another one. retry is the id of a restore to try again: only then
+   * does "smart" take a part of the backup.
    */
-  function startRestore(serverId, backupId, { items = {}, mode, targetFolder, from = serverId, safety = false, move: asked } = {}) {
+  function startRestore(serverId, backupId, { items = {}, mode, targetFolder, from = serverId, safety = false, move: asked, retry = null } = {}) {
     if (closed) return { error: 'The app is stopping.' };
     const server = db.prepare('SELECT * FROM servers WHERE id = ?').get(serverId);
     if (!server) return { error: 'This server no longer exists.' };
@@ -200,6 +221,12 @@ export function createRestores(context) {
     if (backups.running(server.id)) return { error: BACKUP_RUNNING };
     if (!['inplace', 'folder', 'smart', 'move'].includes(mode)) return { error: 'Choose where to restore to.' };
 
+    let again = null;
+    if (retry !== null) {
+      again = retryOf(retry);
+      if (again.error) return { error: again.error };
+      if (again.to !== server.id || again.backup !== backup.id || again.mode !== mode) return { error: NOT_THIS_RETRY };
+    }
     const offered = restorableItems(db, backup);
     let move = null;
     if (mode === 'move') {
@@ -207,15 +234,24 @@ export function createRestores(context) {
       const cleaned = cleanMove(sources, asked);
       if (cleaned.error) return { error: cleaned.error };
       move = cleaned.move;
+      if (again) {
+        if (move.name !== again.move.site || move.folder !== again.move.to) return { error: NOT_THIS_RETRY };
+        // What came back is not copied or imported again.
+        if (!again.items.folders.length) move.at = null;
+        if (!again.items.databases.length) move.database = false;
+      }
     }
     const chosen = {};
-    if (mode === 'smart') items = { folders: offered.folders.map((f) => f.name), volumes: offered.volumes.map((v) => v.name), databases: offered.databases };
+    if (mode === 'smart' && !again) items = { folders: offered.folders.map((f) => f.name), volumes: offered.volumes.map((v) => v.name), databases: offered.databases };
     for (const [kind, key] of move ? [] : [['folders', 'name'], ['volumes', 'name'], ['databases', null]]) {
       const wanted = new Set(items[kind] ?? []);
       chosen[kind] = offered[kind].filter((item) => wanted.has(key ? item[key] : item));
       if (chosen[kind].length !== wanted.size) {
         return { error: 'An item in the form is not in this backup. Reload the page and try again.' };
       }
+      // A smart retry takes only what is left. By hand, any item of that restore may be ticked.
+      const allowed = again && (mode === 'smart' ? again.items : again.original)[kind];
+      if (allowed && ![...wanted].every((item) => allowed.includes(item))) return { error: NOT_THIS_RETRY };
     }
     if (move) {
       chosen.folders = move.at ? [{ name: move.at, path: move.at }] : [];
@@ -229,11 +265,15 @@ export function createRestores(context) {
       target = path;
     }
 
+    const never =
+      mode === 'smart' && !again
+        ? neverPutBack(offered, backup.manifest ? JSON.parse(backup.manifest) : null, sharedOf(server))
+        : null;
     const id = Number(
       db
         .prepare(
-          `INSERT INTO restores (server_id, backup_id, backup_name, mode, target_folder, items, state, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, 'queued', ?)`,
+          `INSERT INTO restores (server_id, backup_id, backup_name, mode, target_folder, items, state, created_at, finished, retry_of)
+           VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?)`,
         )
         .run(
           server.id,
@@ -244,9 +284,22 @@ export function createRestores(context) {
           target,
           JSON.stringify({
             ...chosen,
-            ...(move && { move: { site: move.name, from: move.from, to: move.folder, database: move.login?.database ?? null } }),
+            ...(never && { never }),
+            // Not the password: a retry asks for it again.
+            ...(move && {
+              move: {
+                site: move.name,
+                from: move.from,
+                to: move.folder,
+                database: move.login?.database ?? null,
+                host: move.login?.dbHost ?? null,
+                username: move.login?.username ?? null,
+              },
+            }),
           }),
           Date.now(),
+          JSON.stringify({ folders: [], volumes: [], databases: [] }),
+          again?.root ?? null,
         ).lastInsertRowid,
     );
     let done;
@@ -283,7 +336,7 @@ export function createRestores(context) {
   }
 
   /** Runs a script and returns its report and exit code. */
-  async function report(job, conn, command, problems, keep) {
+  async function report(job, conn, command, problems, keep, done) {
     const step = (text) => {
       job.step = text;
       job.steps.push(text);
@@ -291,7 +344,7 @@ export function createRestores(context) {
     const marker = newBackupMarker();
     const remote = await stream(conn, command(marker));
     if (keep) job.stop = () => remote.abort();
-    const result = readReport(remote.stdout.stderr, marker, problems, { step });
+    const result = readReport(remote.stdout.stderr, marker, problems, { step, done });
     remote.stdout.resume();
     const { code } = await remote.exit;
     return { ...result, code };
@@ -436,6 +489,18 @@ export function createRestores(context) {
     check(job);
   }
 
+  /** Stores each item that came back whole at once, so it is known when the restore is cut off. */
+  function keeper(job, { folders, volumes, databases }) {
+    const lists = { f: ['folders', folders.map((f) => f.name)], v: ['volumes', volumes.map((v) => v.name)], d: ['databases', databases] };
+    const finished = { folders: [], volumes: [], databases: [] };
+    return (kind, index) => {
+      const [key, names] = lists[kind];
+      if (closed || index >= names.length || finished[key].includes(names[index])) return;
+      finished[key].push(names[index]);
+      db.prepare('UPDATE restores SET finished = ? WHERE id = ?').run(JSON.stringify(finished), job.id);
+    };
+  }
+
   async function runJob(job, server, backup, order) {
     const problems = [];
     const notes = [];
@@ -565,6 +630,7 @@ export function createRestores(context) {
             ),
           problems,
           false,
+          keeper(job, order),
         );
       } catch (error) {
         if (!(error instanceof SshError)) throw error;
@@ -646,6 +712,7 @@ export function createRestores(context) {
 
   return {
     startRestore,
+    retryOf,
     startCheck,
     /** {seq, running, live, error, at, done} of the last look at this server, or null. */
     checkOf: (serverId) => checks.get(serverId) ?? null,

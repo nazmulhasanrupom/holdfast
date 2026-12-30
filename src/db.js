@@ -339,6 +339,9 @@ export const migrations = [
      known INTEGER NOT NULL,
      PRIMARY KEY (server_id, folder, user_id)
    );`,
+  // What came back whole (NULL: not known, a row from before), and the first restore of a retry.
+  `ALTER TABLE restores ADD COLUMN finished TEXT;
+   ALTER TABLE restores ADD COLUMN retry_of INTEGER REFERENCES restores(id) ON DELETE SET NULL;`,
 ];
 
 export function openDb(dataDir) {

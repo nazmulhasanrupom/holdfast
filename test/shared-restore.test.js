@@ -218,6 +218,7 @@ require_once ABSPATH . 'wp-settings.php';
     const changed = rows();
     const done = await restore({ ...both, safety: true });
     assert.deepEqual([done.state, done.error, done.problems], ['done', null, null], done.notes);
+    assert.deepEqual(JSON.parse(done.finished), { folders: [root('shop')], volumes: [], databases: [SHOP] });
     assert.equal(await read(`${root('shop')}/index.php`), 'smtest-shop-page');
     assert.equal(rows(), before);
     assert.ok(before.includes(TRAP), before);
@@ -317,6 +318,8 @@ require_once ABSPATH . 'wp-settings.php';
     await withDump((dump) => dump.replace(/^DROP TABLE IF EXISTS `notes`;$/m, (line) => `${bad}${line}`), async () => {
       const failed = await restore({ ...both, safety: true });
       assert.equal(failed.state, 'partial', failed.error);
+      // The files are whole, the database is not: a retry takes only the database.
+      assert.deepEqual(JSON.parse(failed.finished), { folders: [root('shop')], volumes: [], databases: [] });
       assert.match(failed.problems, /Unknown collation: 'smtest_no_such_ci'/);
       assert.match(failed.problems, /stopped at the first error.*safety backup can undo it/);
       // What comes after the error was not run.
@@ -364,6 +367,7 @@ require_once ABSPATH . 'wp-settings.php';
     const done = await restore(move(root('copy')));
     assert.deepEqual([done.state, done.error, done.problems], ['done', null, null], done.notes);
     assert.equal(done.target_folder, root('copy'));
+    assert.deepEqual(JSON.parse(done.finished), { folders: [root('shop')], volumes: [], databases: [SHOP] });
     assert.match(done.notes, /address of the site did not change/);
     assert.match(done.notes, /not in the backup stayed: 1 \(other_options\)/);
 
