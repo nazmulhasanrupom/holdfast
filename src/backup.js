@@ -7,6 +7,7 @@ import { Readable } from 'node:stream';
 import { StringDecoder } from 'node:string_decoder';
 import { encrypt, openAge } from './age.js';
 import { backupScript, newBackupMarker } from './backup-script.js';
+import { helpersFor, helpersOf, isHelperId } from './db-image.js';
 import { loginData } from './db-logins.js';
 import { databaseId } from './discovery.js';
 import { GoogleError } from './google.js';
@@ -126,7 +127,11 @@ export function cleanFolder(text) {
 /** What discovery found, from a row of the servers table. With db, the typed databases too. */
 export function candidatesOf(server, db = null) {
   const found = server.info ? JSON.parse(server.info).candidates : null;
-  const databases = (found?.databases ?? []).map((item) => ({ ...item, id: databaseId(item) }));
+  const helpers = helpersOf(server.info);
+  // What an older discovery took for a database is left out.
+  const databases = (found?.databases ?? [])
+    .map((item) => ({ ...item, id: databaseId(item) }))
+    .filter((item) => !isHelperId(item.id, helpers));
   for (const row of db ? siteRows(db, server.id) : []) {
     if (!row.db_name || databases.some((item) => item.id === row.database_id)) continue;
     const container = row.database_id.slice(SITE_PREFIX.length);
@@ -164,8 +169,13 @@ export function checkSelection({ folders = [], volumes = [], databases = [] }, c
 
 export function savedSettings(db, serverId) {
   const row = db.prepare('SELECT * FROM backup_settings WHERE server_id = ?').get(serverId);
+  const selection = row ? JSON.parse(row.selection) : null;
+  if (selection?.databases) {
+    const helpers = helpersFor(db, serverId);
+    selection.databases = selection.databases.filter((id) => !isHelperId(id, helpers));
+  }
   return {
-    selection: row ? JSON.parse(row.selection) : null,
+    selection,
     schedule: row?.schedule ? JSON.parse(row.schedule) : null,
   };
 }
@@ -312,7 +322,7 @@ export function createBackups(context) {
     const rows = backupRows(db, serverId);
     const backup = rows.find((row) => row.id === backupId);
     if (!backup) return { error: 'This backup no longer exists.', notFound: true };
-    const plan = retryPlan(backup, rows, savedSettings(db, serverId).selection);
+    const plan = retryPlan(backup, rows, savedSettings(db, serverId).selection, helpersFor(db, serverId));
     if (plan.error) return { error: plan.error };
     if (context.retention.deleting(plan.root.id)) return { error: 'This backup is being deleted.' };
     const parent = plan.kind === 'part' ? plan.root.id : null;

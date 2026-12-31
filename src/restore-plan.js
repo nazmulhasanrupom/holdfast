@@ -1,13 +1,12 @@
 // What "Put everything back as it was" does. Pure: the manifest, the contents and the live facts go
 // in, a list of steps with a plain sentence each comes out. The manifest is untrusted input.
 import path from 'node:path';
+import { databaseKind } from './db-image.js';
 import { manifestSites } from './restore-sites.js';
 
 const NAME = /^[A-Za-z0-9_.][A-Za-z0-9_.-]*$/;
-const DATABASE_IMAGE = /mysql|mariadb|percona|postgres|postgis|timescale|pgvector/;
 
-export const isDatabase = (image) =>
-  DATABASE_IMAGE.test(String(image ?? '').toLowerCase().replace(/@.*$/, '').replace(/:[^/]*$/, ''));
+export const isDatabase = (image) => databaseKind(image) !== null;
 const under = (at, folder) => at === folder || at.startsWith(`${folder}/`);
 const names = (items) => items.map((item) => item.name).join(', ');
 const unique = (values) => [...new Set(values)];

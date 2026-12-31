@@ -25,6 +25,7 @@ import {
 } from '../sites.js';
 import { databaseLabel } from '../preflight.js';
 import { checkRetention, retentionOf, saveRetention } from '../retention.js';
+import { helpersOf } from '../db-image.js';
 import { openProblems, partsOf, retryPlan, rootOf, unitState } from '../retry.js';
 import { FREQUENCIES, WEEKDAYS, checkSchedule } from '../scheduler.js';
 import { STATUS, findServer, size } from './servers.js';
@@ -99,21 +100,24 @@ export function holds(row) {
  * What the list says about one backup and Retry. rows: all backups of the server.
  * Returns {retry, parts, done, problems, first, orphan}.
  */
-function retryView(row, rows, saved) {
-  const view = { retry: null, parts: [], done: 0, problems: row.problems?.split('\n') ?? [], first: null, orphan: false };
+function retryView(row, rows, saved, helpers) {
+  const view = { retry: null, parts: [], done: 0, idle: [], problems: row.problems?.split('\n') ?? [], first: null, orphan: false };
   if (row.part) {
     view.first = rootOf(row, rows);
     view.orphan = !view.first;
   } else {
     const parts = partsOf(row, rows);
-    const { data, complete } = unitState(row, parts);
+    const { data, complete, idle } = unitState(row, parts, undefined, helpers);
     view.parts = data.map((part) => ({ ...part, holds: holds(part) }));
-    if (complete) view.done = 1 + data.length;
+    if (complete) {
+      view.done = 1 + data.length;
+      view.idle = idle;
+    }
     // What a part fetched is no problem of the first one any more.
-    if (data.length) view.problems = openProblems([row], [row, ...data]);
+    if (data.length || complete) view.problems = openProblems([row], [row, ...data], helpers);
   }
   if (row.state !== 'failed' && row.state !== 'partial') return view;
-  const plan = retryPlan(row, rows, saved);
+  const plan = retryPlan(row, rows, saved, helpers);
   if (!plan.error) {
     view.retry =
       plan.kind === 'part'
@@ -203,7 +207,7 @@ export function backupsRoutes(context) {
       weekdays: WEEKDAYS,
       backups: shown,
       retries: new Map(
-        shown.map((row) => [row.id, retryView(all.find((other) => other.id === row.id), all, selection)]),
+        shown.map((row) => [row.id, retryView(all.find((other) => other.id === row.id), all, selection, helpersOf(server.info))]),
       ),
       partOfAnother: (row) => Boolean(row.trigger === 'import' && row.manifest && JSON.parse(row.manifest).partOf),
       states: STATES,

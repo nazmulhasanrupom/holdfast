@@ -4,6 +4,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
+import { DB_KIND_SH, databaseKind } from '../src/db-image.js';
 import { loadCrypto } from '../src/crypto.js';
 import { openDb } from '../src/db.js';
 import { databaseId, discover, discoveryScript, newMarker, parseDiscovery, resetInterrupted } from '../src/discovery.js';
@@ -90,6 +91,35 @@ const ALPINE = output({
   services: '',
   tar: 'tar (busybox) 1.36.1',
   folders: '/etc\t300',
+});
+
+test('only an image that holds a database is taken for one', () => {
+  const kinds = {
+    postgres: [
+      'postgres', 'postgres:16-alpine', 'library/postgres', 'bitnami/postgresql', 'supabase/postgres:15.1', 'postgis/postgis',
+      'timescale/timescaledb', 'timescale/timescaledb-ha', 'pgvector/pgvector:pg16', 'registry.example.com:5000/team/my-postgres:16',
+      'registry.example.com:5000/postgres', 'percona/percona-distribution-postgresql', 'gcr.io/x/postgres/16',
+    ],
+    mysql: [
+      'mysql', 'mysql/mysql-server', 'mariadb@sha256:abc', 'percona', 'percona/percona-server', 'bitnami/mariadb-galera',
+      'mysql/community-server', 'container-registry.oracle.com/mysql/enterprise-server:8.4',
+    ],
+    none: [
+      'supabase/postgres-meta:v0.84', 'postgrest/postgrest', 'prometheuscommunity/postgres-exporter', 'wrouesnel/postgres_exporter',
+      'prom/mysqld-exporter', 'dpage/pgadmin4', 'phpmyadmin/phpmyadmin', 'bitnami/pgbouncer', 'bitnami/pgpool', 'mysql/mysql-router',
+      'proxysql/proxysql', 'prodrigestivill/postgres-backup-local', 'eeshugerman/postgres-backup-s3', 'databack/mysql-backup',
+      'percona/percona-xtrabackup', 'zalando/postgres-operator', 'percona/pmm-client', 'timescale/promscale', 'percona/pmm-server',
+      'postgrest/other', 'redis:7',
+    ],
+  };
+  // The shell function of the restore script must say the same.
+  const script = `${DB_KIND_SH}\nfor i; do db_kind "$(printf '%s' "$i" | sed 's/@.*$//; s/:[^/]*$//')"; echo .; done`;
+  for (const [kind, images] of Object.entries(kinds)) {
+    const want = kind === 'none' ? null : kind;
+    for (const image of images) assert.equal(databaseKind(image), want, image);
+    const said = execFileSync('sh', ['-c', script, 'sh', ...images], { encoding: 'utf8' }).split('.\n').slice(0, -1);
+    assert.deepEqual(said.map((line) => line.trim() || null), images.map(() => want), kind);
+  }
 });
 
 test('parses a Debian server', () => {

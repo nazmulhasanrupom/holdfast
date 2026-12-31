@@ -1,5 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { isIP } from 'node:net';
+import { databaseKind } from './db-image.js';
 import { nameSites, saveFoundSites, siteRows, validFolder } from './sites.js';
 import { SshError, asRoot, connect, detectSudo, run, sudoPassword } from './ssh.js';
 
@@ -267,18 +268,11 @@ function parseSites(server, lines) {
 
 const table = (lines, width) => lines.map((line) => line.split('\t')).filter((columns) => columns.length >= width);
 
-const DATABASE_IMAGES = [
-  ['mysql', /mysql|mariadb|percona/],
-  ['postgres', /postgres|postgis|timescale|pgvector/],
-];
-
 function containerDatabases(containers) {
   const found = [];
   for (const { name, image, state } of containers) {
     if (state !== 'running') continue;
-    // The repository without its tag or digest.
-    const repository = image.toLowerCase().replace(/@.*$/, '').replace(/:[^/]*$/, '');
-    const kind = DATABASE_IMAGES.find(([, pattern]) => pattern.test(repository))?.[0];
+    const kind = databaseKind(image);
     if (kind) found.push({ kind, where: 'docker', container: name });
   }
   return found;

@@ -1,6 +1,7 @@
 // The remote half of a restore: POSIX sh scripts that receive, check and apply an archive.
 // Every value goes through shellQuote. Reports go to stderr behind a random marker.
 import { CONTAINER_FACTS, LOGIN_SH, MYSQL_NEEDS, POSTGRES_NEEDS } from './backup-script.js';
+import { DB_KIND_SH } from './db-image.js';
 import { LINKS, LIST } from './restore-links.js';
 import { moveReady, siteRestoreShell } from './restore-sites.js';
 import { SITE_NAME, siteShell } from './sites.js';
@@ -684,12 +685,14 @@ move_all() {
   find "$1" -mindepth 1 -maxdepth 1 -exec sh -c 'exec mv -- "$@" "$0"' "$2" {} +
 }
 
+${DB_KIND_SH}
+
 # Whether a database or another container serves again after it was started.
 serves() {
   image=$(docker inspect -f '{{.Config.Image}}' "$1" 2>/dev/null | tr '[:upper:]' '[:lower:]' | sed 's/@.*$//; s/:[^/]*$//')
-  case $image in
-    *postgres*|*postgis*|*timescale*|*pgvector*) db_wait postgres "$1" ;;
-    *mysql*|*mariadb*|*percona*) db_wait mysql "$1" ;;
+  case $(db_kind "$image") in
+    postgres) db_wait postgres "$1" ;;
+    mysql) db_wait mysql "$1" ;;
     *) sleep 3; [ "$(docker inspect -f '{{.State.Running}} {{.State.Restarting}}' "$1" 2>/dev/null)" = 'true false' ] ;;
   esac
 }
@@ -762,7 +765,7 @@ volume_back() {
   for c in $users; do
     image=$(docker inspect -f '{{.Config.Image}}' "$c" | tr '[:upper:]' '[:lower:]' | sed 's/@.*$//; s/:[^/]*$//')
     mounted=$(docker inspect -f "{{range .Mounts}}{{if eq .Name \"$1\"}}{{.Destination}} {{end}}{{end}}" "$c")
-    case "$image $mounted" in
+    case "$(db_kind "$image") $mounted" in
       *mysql*|*mariadb*|*percona*|*postgres*|*postgis*|*timescale*|*pgvector*)
         if [ -n "$4" ]; then swap=1; continue; fi
         problem "$1: Database files cannot be put back while mixed with newer ones. Restore the database itself, or restore this volume into a new folder."

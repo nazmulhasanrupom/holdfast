@@ -5,8 +5,9 @@ import net from 'node:net';
 import { Readable } from 'node:stream';
 import { after, before, describe, test } from 'node:test';
 import { MYSQL_NEEDS, backupScript } from '../src/backup-script.js';
+import { candidatesOf, savedSettings } from '../src/backup.js';
 import { inspectArchive } from '../src/inspect.js';
-import { openProblems, retryPlan, unitState } from '../src/retry.js';
+import { WHOLE, openProblems, retryPlan, unitState } from '../src/retry.js';
 import { startApp } from './fixtures/app.js';
 import { dockerMissing, startSshd } from './fixtures/sshd/container.js';
 
@@ -103,6 +104,32 @@ test('other problems than a missing item stay, and the unit is not whole', () =>
   const other = { ...SELECTION, databases: [], folders: ['/srv/site', '/srv/new'] };
   const added = partOf(changed, { contents: JSON.stringify({ folders: [{ name: '/srv/new', path: '/srv/new' }] }) });
   assert.equal(unitState(changed, [added], other).complete, false);
+});
+
+const META = 'postgres:docker:supabase-meta-x';
+const REST = 'postgres:docker:supabase-rest-x';
+const HELPERS = new Set(['supabase-meta-x', 'supabase-rest-x']);
+const DUMPS = HELPERS.values()
+  .map((name) => `Database dump failed (PostgreSQL in container ${name}): sh: 6: exec: pg_dumpall: not found`)
+  .toArray()
+  .join('\n');
+
+test('a backup that is partly done only because of helper containers is whole', () => {
+  const asked = { folders: ['/srv/site'], volumes: ['data'], databases: ['postgres:docker:supabase-db-x', META, REST] };
+  const contents = JSON.stringify({ ...ALL_BUT_DB, databases: ['postgres:docker:supabase-db-x'] });
+  const root = { id: 1, trigger: 'manual', state: 'partial', part: 0, selection: JSON.stringify(asked), contents, problems: DUMPS };
+  const state = unitState(root, [], undefined, HELPERS);
+  assert.deepEqual([state.complete, state.idle], [true, ['supabase-meta-x', 'supabase-rest-x']]);
+  assert.deepEqual(openProblems([root], [root], HELPERS), []);
+  assert.deepEqual(retryPlan(root, [root], null, HELPERS), { error: WHOLE });
+  // Something else missing: only that is fetched.
+  const short = { ...root, contents: JSON.stringify({ ...ALL_BUT_DB }) };
+  assert.deepEqual(retryPlan(short, [short], null, HELPERS).selection.databases, ['postgres:docker:supabase-db-x']);
+  // A failed one is made again without them.
+  const failed = { ...root, state: 'failed', contents: null };
+  assert.deepEqual(retryPlan(failed, [failed], null, HELPERS).selection.databases, ['postgres:docker:supabase-db-x']);
+  // A container that is not known stays.
+  assert.equal(unitState(root, []).complete, false);
 });
 
 test('a part names the first backup in its description', async () => {
@@ -271,6 +298,25 @@ describe('the Retry button', () => {
     assert.match(list, /Some files could not be read\./);
     assert.match(list, /Retry whole backup<\/button>/);
     assert.match(list, /Part of another backup\./);
+  });
+
+  test('helper containers ticked before heal by themselves', async () => {
+    const asked = { folders: ['/srv/site'], volumes: ['data'], databases: [META, REST] };
+    const id = server('supabase', asked);
+    const info = {
+      containers: [...HELPERS].map((name) => ({ name, image: name.includes('meta') ? 'supabase/postgres-meta:v1' : 'postgrest/postgrest' })),
+      candidates: { folders: [], volumes: [], databases: [...HELPERS].map((container) => ({ kind: 'postgres', where: 'docker', container })) },
+    };
+    web.db.prepare('UPDATE servers SET info = ? WHERE id = ?').run(JSON.stringify(info), id);
+    const backup = add(id, { selection: JSON.stringify(asked), contents: JSON.stringify(ALL_BUT_DB), problems: DUMPS });
+    assert.deepEqual(savedSettings(web.db, id).selection.databases, []);
+    assert.deepEqual(candidatesOf(web.db.prepare('SELECT * FROM servers WHERE id = ?').get(id)).databases, []);
+    const list = await page(id);
+    assert.match(list, /status-ok">Done</);
+    assert.match(list, /These containers hold no database, so nothing is missing: supabase-meta-x, supabase-rest-x\./);
+    assert.doesNotMatch(list, /pg_dumpall|Retry whole backup|Retry missing part|value="postgres:docker/);
+    await retry(id, backup);
+    assert.equal(count(id), 1);
   });
 
   test('a finished part starts the clean-up only when the unit is whole', () => {

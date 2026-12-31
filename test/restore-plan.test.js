@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { planItems, planRestore } from '../src/restore-plan.js';
+import { isDatabase, planItems, planRestore } from '../src/restore-plan.js';
 
 const ID = 'a'.repeat(64);
 const container = (name, image, more = {}) => ({ name, image, running: true, project: null, service: null, ...more });
@@ -131,4 +131,13 @@ test('a backup without a description', () => {
   assert.equal(plan.sameMachine, null);
   assert.deepEqual(kinds(plan), ['folders', 'volume', 'database']);
   assert.match(plan.notes[0], /no description/);
+});
+
+test('containers that only talk to a database are not one, also in an older backup', () => {
+  assert.equal(isDatabase('supabase/postgres:15'), true);
+  assert.equal(isDatabase('postgrest/postgrest'), false);
+  const was = manifest([composed('db', 'supabase/postgres:15'), composed('meta', 'supabase/postgres-meta:v1'), composed('rest', 'postgrest/postgrest')]);
+  const chosen = contents({ databases: ['postgres:docker:shop-db-1', 'postgres:docker:shop-meta-1'] });
+  const plan = planRestore(was, chosen, live());
+  assert.ok(planItems(plan).databases.includes('postgres:docker:shop-db-1'));
 });

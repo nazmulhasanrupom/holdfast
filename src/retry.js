@@ -1,4 +1,5 @@
 // A backup that was tried again. The first one (the root) and its parts are one unit. All pure.
+import { isHelperId } from './db-image.js';
 import { databaseName } from './restore-script.js';
 
 export const BUSY = 'A backup of this server is already running.';
@@ -29,13 +30,13 @@ function heldBy(rows) {
   return { folders, volumes, databases };
 }
 
-/** The asked items that none of the rows holds. */
-function missingFrom(asked, rows) {
+/** The asked items that none of the rows holds. A database of a helper container is never missing. */
+function missingFrom(asked, rows, helpers) {
   const held = heldBy(rows);
   return {
     folders: (asked.folders ?? []).filter((name) => !held.folders.has(name)),
     volumes: (asked.volumes ?? []).filter((name) => !held.volumes.has(name)),
-    databases: (asked.databases ?? []).filter((id) => !held.databases.has(id)),
+    databases: (asked.databases ?? []).filter((id) => !held.databases.has(id) && !isHelperId(id, helpers)),
   };
 }
 
@@ -51,16 +52,18 @@ const NOT_TAKEN = [
 
 /**
  * The problems of the rows that are still true: all but those about an item that one of the rows
- * holds now. A line that names no such item stays, such as a file that could not be read.
+ * holds now, and failed dumps of containers that hold no database. A line that names no such item
+ * stays, such as a file that could not be read.
  */
-export function openProblems(rows, all = rows) {
+export function openProblems(rows, all = rows, helpers = new Set()) {
   const held = heldBy(all);
   const lines = new Set();
   for (const path of [...held.folders.keys(), ...held.folders.values(), ...held.volumes.values()]) {
     for (const start of NOT_TAKEN) lines.add(asLine(start + path));
   }
   for (const name of held.volumes.keys()) lines.add(asLine(`Docker volume not found, or Docker cannot be used: ${name}`));
-  const dumps = [...held.databases].map((id) => {
+  const none = [...helpers].flatMap((name) => [`mysql:docker:${name}`, `postgres:docker:${name}`]);
+  const dumps = [...held.databases, ...none].map((id) => {
     const [kind, where, ...rest] = id.split(':');
     return asLine(`Database dump failed (${databaseName({ kind, where, container: rest.join(':') })}): `);
   });
@@ -71,15 +74,24 @@ export function openProblems(rows, all = rows) {
 
 /**
  * A partly done root with its parts. asked is what the root was asked to hold.
- * complete: together they hold all of it, and nothing else went wrong.
+ * complete: together they hold all of it, and nothing else went wrong. idle: the asked containers
+ * that hold no database.
  */
-export function unitState(root, parts, asked = root.selection ? JSON.parse(root.selection) : null) {
+export function unitState(root, parts, asked = root.selection ? JSON.parse(root.selection) : null, helpers = new Set()) {
   const data = parts.filter(holdsData);
   const members = [root, ...data];
-  const missing = asked ? missingFrom(asked, members) : null;
+  const missing = asked ? missingFrom(asked, members, helpers) : null;
+  const held = heldBy(members).databases;
+  const idle = (asked?.databases ?? [])
+    .filter((id) => !held.has(id) && isHelperId(id, helpers))
+    .map((id) => id.split(':').slice(2).join(':'));
   const complete =
-    root.state === 'partial' && data.length > 0 && missing !== null && !countItems(missing) && !openProblems(members).length;
-  return { data, missing, complete };
+    root.state === 'partial' &&
+    (data.length > 0 || idle.length > 0) &&
+    missing !== null &&
+    !countItems(missing) &&
+    !openProblems(members, members, helpers).length;
+  return { data, missing, idle: [...new Set(idle)], complete };
 }
 
 export const partsOf = (root, rows) => rows.filter((row) => row.part && row.parent_id === root.id);
@@ -90,9 +102,9 @@ export const rootOf = (row, rows) =>
 
 /**
  * What Retry on a backup does. rows: all backups of the server; saved: the selection saved now.
- * Returns {kind: 'part' | 'whole', root, asked, selection} or {error}.
+ * helpers: the containers that hold no database. Returns {kind: 'part' | 'whole', root, asked, selection} or {error}.
  */
-export function retryPlan(backup, rows, saved) {
+export function retryPlan(backup, rows, saved, helpers = new Set()) {
   if (backup.trigger === 'import') return { error: 'An imported backup cannot be tried again.' };
   if (!OWN.has(backup.trigger)) return { error: 'A safety backup cannot be tried again.' };
   const root = rootOf(backup, rows);
@@ -100,11 +112,14 @@ export function retryPlan(backup, rows, saved) {
   const parts = partsOf(root, rows);
   if ([root, backup, ...parts].some(active)) return { error: BUSY };
   if (root.state === 'done') return { error: WHOLE };
-  const asked = root.selection ? JSON.parse(root.selection) : saved;
+  const stored = root.selection ? JSON.parse(root.selection) : saved;
+  const asked = stored?.databases
+    ? { ...stored, databases: stored.databases.filter((id) => !isHelperId(id, helpers)) }
+    : stored;
+  if (root.state === 'partial' && unitState(root, parts, stored, helpers).complete) return { error: WHOLE };
   if (!countItems(asked)) return { error: EMPTY };
   if (root.state === 'partial') {
-    const { missing, complete } = unitState(root, parts, asked);
-    if (complete) return { error: WHOLE };
+    const { missing } = unitState(root, parts, asked, helpers);
     // Without a record of what went in, it is not known what is missing.
     if (root.contents && countItems(missing)) return { kind: 'part', root, asked, selection: missing };
   }

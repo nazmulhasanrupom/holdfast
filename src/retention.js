@@ -1,5 +1,6 @@
 // What the app deletes by itself: the old backups and safety backups of a server.
 import { rm } from 'node:fs/promises';
+import { helpersFor } from './db-image.js';
 import { OWN, holdsData, partsOf, unitState } from './retry.js';
 
 export const DEFAULT_KEEP = 7;
@@ -13,12 +14,12 @@ const newestFirst = (rows) => [...rows].sort((a, b) => b.id - a.id);
  * One unit for each backup, or for a first backup with its parts. as: how it counts.
  * A part whose first backup is gone is never a complete one.
  */
-function unitOf(row, rows) {
+function unitOf(row, rows, helpers) {
   if (row.part) return { rows: [row], id: row.id, newest: row.id, as: holdsData(row) ? 'partial' : row.state };
   const parts = partsOf(row, rows);
   const data = parts.filter(holdsData);
   let as = row.state;
-  if (row.state === 'partial' && unitState(row, parts).complete) as = 'done';
+  if (row.state === 'partial' && unitState(row, parts, undefined, helpers).complete) as = 'done';
   else if (row.state === 'failed' && data.length) as = 'partial';
   return { rows: [...newestFirst(parts), row], id: row.id, newest: Math.max(row.id, ...data.map((part) => part.id)), as };
 }
@@ -29,11 +30,11 @@ function unitOf(row, rows) {
  * safety backups are never picked. The newest good backup always stays. A unit with a waiting or
  * running job, or with an id in used, is left alone.
  */
-export function pickUnits(rows, keep, used = new Set()) {
+export function pickUnits(rows, keep, used = new Set(), helpers = new Set()) {
   const count = Math.max(1, Math.trunc(keep) || DEFAULT_KEEP);
   const own = newestFirst(rows.filter((row) => OWN.has(row.trigger)));
   const roots = new Set(own.filter((row) => !row.part).map((row) => row.id));
-  const units = own.filter((row) => !row.part || !roots.has(row.parent_id)).map((row) => unitOf(row, own));
+  const units = own.filter((row) => !row.part || !roots.has(row.parent_id)).map((row) => unitOf(row, own, helpers));
   const done = units.filter((unit) => unit.as === 'done');
   // A partial one may hold what no newer one has, until enough complete ones are newer than it.
   const partial =
@@ -162,7 +163,7 @@ export function createRetention(context) {
     for (;;) {
       // Looked at again each time: a restore or a retry may have started while one was deleted.
       if (restoring(serverId)) return;
-      const unit = pickUnits(rowsOf(serverId), keep, used()).find((ids) => !tried.has(ids.at(-1)));
+      const unit = pickUnits(rowsOf(serverId), keep, used(), helpersFor(db, serverId)).find((ids) => !tried.has(ids.at(-1)));
       if (!unit) return;
       tried.add(unit.at(-1));
       await removeUnit(unit);
@@ -175,7 +176,7 @@ export function createRetention(context) {
     if (!row?.part) return true;
     const rows = rowsOf(row.server_id);
     const root = rows.find((other) => other.id === row.parent_id);
-    return root !== undefined && unitState(root, partsOf(root, rows)).complete;
+    return root !== undefined && unitState(root, partsOf(root, rows), undefined, helpersFor(db, row.server_id)).complete;
   }
 
   /** Call after a safety backup that is done. */
