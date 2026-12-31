@@ -101,6 +101,7 @@
     <% for (const item of planned.volumes) { %><input type="hidden" name="volume" value="<%= item.name %>"><% } %>
     <% for (const id of planned.databases) { %><input type="hidden" name="database" value="<%= id %>"><% } %>
     <% } %>
+    <%- include('restore-users', { parts: smartUsers, ticked: smart ? form.replace : [] }) %>
     <div class="field">
       <label for="smart-confirm">Type the server name, <%= to.name %></label>
       <input id="smart-confirm" name="confirm" value="<%= smart ? form.confirm : '' %>" autocomplete="off" autocapitalize="none" spellcheck="false"<% if (blocked) { %> disabled<% } %>>
@@ -159,6 +160,7 @@
       </ul>
       <p>Make a fresh backup first.</p>
     </div>
+    <%- include('restore-users', { parts: handUsers, ticked: smart ? [] : form.replace }) %>
     <div class="field">
       <label for="confirm">Original place only: type the server name, <%= server.name %></label>
       <input id="confirm" name="confirm" value="<%= smart ? '' : form.confirm %>" autocomplete="off" autocapitalize="none" spellcheck="false">

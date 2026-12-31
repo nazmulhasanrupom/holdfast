@@ -1,6 +1,7 @@
 // The remote half of a backup: one POSIX sh script. It writes a tar.gz to stdout.
 // Every value goes through shellQuote. Problems are reported on stderr behind a random marker.
 import { randomBytes } from 'node:crypto';
+import { MYSQL_IMPORT, USERS_BACKUP_SH, USERS_CHECK_SH, hasUsers } from './mysql-users.js';
 import { SITE_NAME, cleanSite, siteShell } from './sites.js';
 import { shellQuote } from './ssh.js';
 
@@ -18,16 +19,19 @@ const MYSQL_INNER = String.raw`val() {
 }
 if command -v mariadb-dump >/dev/null 2>&1; then d=mariadb-dump; else d=mysqldump; fi
 w=$1; shift
+# The databases that the dump left out are asked for by name: the names end the options.
+all=--all-databases
+case " $* " in *' --databases '*) all='' ;; esac
 # The saved login arrives on stdin as an option file.
 if [ "$w" = saved ]; then
-  cat | "$d" --defaults-extra-file=/dev/stdin --all-databases --single-transaction --quick --routines --events "$@"
+  cat | "$d" --defaults-extra-file=/dev/stdin $all --single-transaction --quick --routines --events "$@"
   exit
 fi
 if [ "$w" = root ]; then
   val MARIADB_ROOT_PASSWORD; p=$v
   [ -n "$p" ] || { val MYSQL_ROOT_PASSWORD; p=$v; }
   [ -z "$p" ] || { MYSQL_PWD=$p; export MYSQL_PWD; }
-  exec "$d" -uroot --all-databases --single-transaction --quick --routines --events "$@"
+  exec "$d" -uroot $all --single-transaction --quick --routines --events "$@"
 fi
 val MARIADB_USER; u=$v
 [ -n "$u" ] || { val MYSQL_USER; u=$v; }
@@ -37,6 +41,7 @@ val MARIADB_DATABASE; b=$v
 [ -n "$b" ] || { val MYSQL_DATABASE; b=$v; }
 [ -n "$u" ] && [ -n "$b" ] || exit 9
 MYSQL_PWD=$p; export MYSQL_PWD
+[ -n "$all" ] || exec "$d" -u"$u" --single-transaction --quick "$@"
 exec "$d" -u"$u" --single-transaction --quick --no-tablespaces "$@" --databases "$b"`;
 
 // --clean, because a dump without it cannot be put over existing data.
@@ -248,10 +253,75 @@ why() {
   fi
 }
 
+# A dump can leave databases out without an error: MySQL 8 writes none for a login without rights
+# on everything. So what the dump holds is compared with what its login sees. A name in a dump
+# stands between backticks, which awk writes as \140.
+dump_lacks() {
+  LC_ALL=C awk 'FILENAME == ARGV[1] {
+      if (/^USE \140.*\140;\r?$/) { n = substr($0, 6); sub(/\140;\r?$/, "", n); gsub(/\140\140/, "\140", n); held[n] = 1 }
+      next
+    }
+    !($0 in held)' "$out" "$T/dbs.want" >"$T/dbs.lack"
+}
+dump_none() { ! LC_ALL=C awk '/^USE \140/ { found = 1; exit } END { exit !found }' "$out"; }
+
+# dump_whole <seen> <again>, after a good dump, with the login of that dump: seen runs the SQL on
+# stdin, again dumps the databases of $T/dbs.want. A dump that is not whole has failed.
+dump_whole() {
+  [ "$rc" = 0 ] || return 0
+  kept=''
+  # A login can be meant for the dump tool alone, as in [mysqldump] of an option file. Then only a
+  # dump without any database has failed.
+  printf 'SET NAMES utf8mb4; SHOW DATABASES;\n' | "$1" >"$T/dbs.all" 2>"$T/err" || : >"$T/dbs.all"
+  LC_ALL=C awk '$0 != "information_schema" && $0 != "performance_schema" && $0 != "mysql" && $0 != "sys"' "$T/dbs.all" >"$T/dbs.want"
+  if [ -s "$T/dbs.want" ]; then
+    dump_lacks
+    [ -s "$T/dbs.lack" ] || return 0
+    "$2"
+    if [ "$rc" != 0 ]; then fatal=$(said); return 0; fi
+    dump_lacks
+    [ -s "$T/dbs.lack" ] || return 0
+    fatal="The dump left out these databases: $(awk '{ printf "%s%s", sep, $0; sep = ", " }' "$T/dbs.lack")."
+  elif dump_none; then
+    fatal='This login sees no database. Add a database login that may read them.'
+  else return 0
+  fi
+  rc=1
+}
+
+# The two for MySQL on the server. $dc is its client, $dopt the login.
+host_seen() {
+  if [ -n "$dc" ]; then "$dc" $` + '{dopt:+"$dopt"}' + String.raw` -N -B -r; else cat >/dev/null; fi
+}
+host_again() {
+  set -- $` + '{dopt:+"$dopt"}' + String.raw` --single-transaction --quick --routines --events $MORE --no-tablespaces --databases --
+  while IFS= read -r n; do set -- "$@" "$n"; done <"$T/dbs.want"
+  "$d" "$@" >"$out" 2>"$T/err"
+  rc=$?
+}
+
+# The two for MySQL in the container $box. $dby is the login.
+box_seen() {
+  if [ "$dby" = saved ]; then
+    { cat "$L/mysql-docker-$box"; echo '#end'; cat; } | docker exec -i "$box" sh -c "$MYSQL_IMPORT" sh saved -N -B -r
+  else docker exec -i "$box" sh -c "$MYSQL_IMPORT" sh "$dby" -N -B -r
+  fi
+}
+box_again() {
+  set -- $MORE --no-tablespaces --databases --
+  while IFS= read -r n; do set -- "$@" "$n"; done <"$T/dbs.want"
+  if [ "$dby" = saved ]; then
+    docker exec -i "$box" sh -c "$MYSQL_INNER" sh saved "$@" <"$L/mysql-docker-$box" >"$out" 2>"$T/err"
+  else docker exec "$box" sh -c "$MYSQL_INNER" sh "$dby" "$@" </dev/null >"$out" 2>"$T/err"
+  fi
+  rc=$?
+}
+
 mysql_dump() {
   src=$1; shift
   "$d" "$@" --all-databases --single-transaction --quick --routines --events $MORE >"$out" 2>"$T/err"
   rc=$?
+  [ "$rc" != 0 ] || dopt=$` + '{1:-}' + String.raw`
   tried "$src"
 }
 
@@ -263,8 +333,15 @@ mysql_host() {
   fi
   if [ -z "$d" ]; then [ -n "$SAFE" ] || problem "Database dump failed (MySQL on the server): mysqldump was not found."; return; fi
   reset
+  dopt=''
+  dby=''
+  dc=''
+  if command -v mariadb >/dev/null 2>&1; then dc=mariadb; elif command -v mysql >/dev/null 2>&1; then dc=mysql; fi
   mysql_sources mysql_dump "$L/mysql-host"
+  dump_whole host_seen host_again
   dumped "$rc" "$out" "MySQL on the server" "$(why MySQL)"
+  # The database users go beside a real dump. A test of the login saves none.
+  [ -n "$OUT" ] || users_save mysql-host mysql:host "MySQL on the server" ''
 }
 
 pg_saved() {
@@ -306,21 +383,33 @@ mysql_docker() {
   ! no_container "$1" || return 0
   out=$OUT; [ -n "$out" ] || out=$T/databases/mysql-docker-$1.sql
   reset
+  dopt=''
+  box=$1
   if [ -s "$L/mysql-docker-$1" ]; then
+    dby=saved
     docker exec -i "$1" sh -c "$MYSQL_INNER" sh saved $MORE <"$L/mysql-docker-$1" >"$out" 2>"$T/err"
     rc=$?
-    if tried saved; then dumped "$rc" "$out" "MySQL in container $1" "$(why MySQL)"; return; fi
+    if tried saved; then
+      dump_whole box_seen box_again
+      dumped "$rc" "$out" "MySQL in container $1" "$(why MySQL)"
+      [ -n "$OUT" ] || users_save "mysql-docker-$1" "mysql:docker:$1" "MySQL in container $1" "$1"
+      return
+    fi
   fi
+  dby=root
   docker exec "$1" sh -c "$MYSQL_INNER" sh root $MORE </dev/null >"$out" 2>"$T/err"
   rc=$?
   if [ "$rc" != 0 ]; then
     cp "$T/err" "$T/err.root"
+    dby=user
     docker exec "$1" sh -c "$MYSQL_INNER" sh user $MORE </dev/null >"$out" 2>"$T/err"
     rc=$?
     [ "$rc" != 9 ] || cp "$T/err.root" "$T/err"
   fi
   tried container
+  dump_whole box_seen box_again
   dumped "$rc" "$out" "MySQL in container $1" "$(why MySQL)"
+  [ -n "$OUT" ] || users_save "mysql-docker-$1" "mysql:docker:$1" "MySQL in container $1" "$1"
 }
 
 pg_box() {
@@ -415,6 +504,8 @@ fi
 
 # The description goes first, so that it can be read from the start of the file.
 meta='server-manager/manifest.json server-manager/facts server-manager/items server-manager/containers server-manager/users'
+# Only a backup with database users has their names.
+[ ! -s "$T/server-manager/dbusers" ] || meta="$meta server-manager/dbusers"
 if [ -n "$gnu" ]; then
   # A -C with no name after it makes GNU tar fail.
   if [ -z "$dumps" ]; then set -- -C / "$@"
@@ -478,6 +569,7 @@ export function backupScript(
     `CONTAINER_FACTS=${shellQuote(CONTAINER_FACTS)}`,
     HEAD,
     LOGIN_SH,
+    ...(databases.some(hasUsers) ? [`MYSQL_IMPORT=${shellQuote(MYSQL_IMPORT)}`, USERS_BACKUP_SH] : []),
     ...siteLines(databases),
     // loginData must then be sent on stdin.
     ...(logins ? ['read_logins', 'exec </dev/null'] : []),
@@ -526,6 +618,8 @@ export function testScript(id, marker, { login = false, site = null } = {}) {
   const call = dumpCall(id, { [id]: site });
   if (!call) return null;
   const mysql = id.startsWith('mysql:');
+  // Whether the dump holds what the login sees, and whether that login can list the users.
+  const users = hasUsers(id);
   return [
     `M=${shellQuote(marker)}`,
     "SAFE=''",
@@ -533,6 +627,7 @@ export function testScript(id, marker, { login = false, site = null } = {}) {
     `POSTGRES_INNER=${shellQuote(POSTGRES_INNER)}`,
     HEAD,
     LOGIN_SH,
+    ...(users ? [`MYSQL_IMPORT=${shellQuote(MYSQL_IMPORT)}`, USERS_CHECK_SH] : []),
     ...siteLines([id]),
     ...(login ? ['read_logins'] : []),
     'exec </dev/null',
@@ -540,6 +635,7 @@ export function testScript(id, marker, { login = false, site = null } = {}) {
     mysql ? 'OUT=$T/test.sql' : 'OUT=/dev/null',
     'reset',
     call,
+    ...(users ? [`users_look ${shellQuote(id.split(':').slice(2).join(':'))}`] : []),
     // A MySQL user that may not read everything still dumps what it sees. It does not see "mysql".
     ...(mysql && !isSite(id) ? [`[ "$rc" != 0 ] || grep -q '^-- Current Database: .mysql.' "$OUT" || printf '%s limited\\n' "$M" >&2`] : []),
     `printf '%s tested %s %s\\n' "$M" "$rc" "$used" >&2`,

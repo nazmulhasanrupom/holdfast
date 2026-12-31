@@ -4,7 +4,7 @@ import { planItems, planRestore } from './restore-plan.js';
 export const BUSY = 'A backup or restore of this server is running. Wait for it to finish.';
 export const GONE = 'The backup of this restore is gone, so it cannot be tried again.';
 export const NOTHING_LEFT =
-  'Everything came back, so there is nothing to retry. Look at the problems above. To restore again anyway, use the Restore button of the backup.';
+  'All files and data came back, so there is nothing to retry. Look at the problems above. To restore again anyway, use the Restore button of the backup.';
 export const DONE_LATER = 'A later retry got everything back.';
 const NOT_RETRIED = 'Only a failed or partly done restore can be tried again.';
 

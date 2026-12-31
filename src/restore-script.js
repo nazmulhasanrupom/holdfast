@@ -1,7 +1,8 @@
 // The remote half of a restore: POSIX sh scripts that receive, check and apply an archive.
 // Every value goes through shellQuote. Reports go to stderr behind a random marker.
-import { CONTAINER_FACTS, LOGIN_SH, MYSQL_NEEDS, POSTGRES_NEEDS } from './backup-script.js';
+import { CONTAINER_FACTS, LOGIN_SH, MYSQL_NEEDS, POSTGRES_NEEDS, TEMP_SH } from './backup-script.js';
 import { DB_KIND_SH } from './db-image.js';
+import { MYSQL_IMPORT, USERS_CHECK_SH, USERS_RESTORE_SH, hasUsers, replaceLines } from './mysql-users.js';
 import { LINKS, LIST } from './restore-links.js';
 import { moveReady, siteRestoreShell } from './restore-sites.js';
 import { SITE_NAME, siteShell } from './sites.js';
@@ -58,11 +59,36 @@ case $T in
 esac
 A=$T/a.tar.gz`;
 
-/** Reads what the server is like now. It changes nothing. */
-export const liveScript = (marker) => `M=${shellQuote(marker)}
+/**
+ * The names of the database users of the server, in a shell of its own: when it fails, the rest
+ * of the look goes on. With logins, loginData comes on stdin.
+ */
+const usersLook = (databases, logins) =>
+  [
+    '(',
+    'umask 077',
+    's dbusers',
+    TEMP_SH,
+    LOGIN_SH,
+    ...(logins ? ['read_logins'] : []),
+    'exec </dev/null',
+    `MYSQL_IMPORT=${shellQuote(MYSQL_IMPORT)}`,
+    USERS_CHECK_SH,
+    "dc=''",
+    'if command -v mariadb >/dev/null 2>&1; then dc=mariadb; elif command -v mysql >/dev/null 2>&1; then dc=mysql; fi',
+    ...databases.map((id, i) => `users_names ${i} ${shellQuote(id.split(':').slice(2).join(':'))}`),
+    ')',
+  ].join('\n');
+
+/**
+ * Reads what the server is like now. It changes nothing. databases: MySQL ids whose user names
+ * are read too.
+ */
+export const liveScript = (marker, { databases = [], logins = false } = {}) => `M=${shellQuote(marker)}
 ${PATH}
 FACTS=${shellQuote(CONTAINER_FACTS)}
 s() { printf '\\n%s %s\\n' "$M" "$1"; }
+${databases.length ? usersLook(databases, logins) : ''}
 limit=''
 if command -v timeout >/dev/null 2>&1 && timeout 5 true >/dev/null 2>&1; then limit='timeout 30'; fi
 s machine; id=$(cat /etc/machine-id 2>/dev/null); [ -z "$id" ] || printf '%s' "server-manager:$id" | sha256sum 2>/dev/null | cut -c 1-64
@@ -80,8 +106,21 @@ fi
 s end
 exit 0`;
 
+/** The names that usersLook read: {database id: [{user, host}]}. A database not read is left out. */
+function readUsers(lines, databases) {
+  const read = {};
+  const text = (hex) => Buffer.from(hex.slice(1), 'hex').toString('utf8');
+  for (const line of lines) {
+    const [at, user, host] = line.split(' ');
+    const id = databases[at];
+    if (id && user === 'read') read[id] = [];
+    else if (read[id] && host) read[id].push({ user: text(user), host: text(host) });
+  }
+  return read;
+}
+
 /** The facts of liveScript, or null when its answer is not complete. */
-export function parseLive(output, marker, access) {
+export function parseLive(output, marker, access, databases = []) {
   const sections = new Map();
   let lines = null;
   for (const line of output.split('\n')) {
@@ -113,6 +152,7 @@ export function parseLive(output, marker, access) {
     compose: one('compose'),
     containers,
     volumes: all('volumes'),
+    ...(databases.length && { dbUsers: readUsers(all('dbusers'), databases) }),
   };
 }
 
@@ -241,36 +281,7 @@ there() { if [ "$1" = 0 ]; then found=1; else problem "Not in this backup: $2"; 
   return lines.join('\n');
 }
 
-// Both run inside the database container, so its passwords never appear in a command line.
-const MYSQL_IMPORT = String.raw`val() {
-  eval "v=\${$1:-}; f=\${$1_FILE:-}"
-  if [ -z "$v" ] && [ -n "$f" ] && [ -r "$f" ]; then v=$(cat "$f"); fi
-}
-if command -v mariadb >/dev/null 2>&1; then c=mariadb; else c=mysql; fi
-m=$1; shift
-# The saved login comes first on stdin, up to #end. The option file goes to the client on fd 3.
-if [ "$m" = saved ]; then
-  o=''
-  while IFS= read -r l && [ "$l" != '#end' ]; do o="$o$l
-"; done
-  exec 4<&0
-  printf '%s' "$o" | "$c" --defaults-extra-file=/dev/fd/3 "$@" 3<&0 0<&4
-  exit
-fi
-if [ "$m" = root ]; then
-  val MARIADB_ROOT_PASSWORD; p=$v
-  [ -n "$p" ] || { val MYSQL_ROOT_PASSWORD; p=$v; }
-  [ -z "$p" ] || { MYSQL_PWD=$p; export MYSQL_PWD; }
-  exec "$c" -uroot "$@"
-fi
-val MARIADB_USER; u=$v
-[ -n "$u" ] || { val MYSQL_USER; u=$v; }
-val MARIADB_PASSWORD; p=$v
-[ -n "$p" ] || { val MYSQL_PASSWORD; p=$v; }
-[ -n "$u" ] || exit 9
-MYSQL_PWD=$p; export MYSQL_PWD
-exec "$c" -u"$u" "$@"`;
-
+// It runs inside the database container, as MYSQL_IMPORT does.
 const POSTGRES_IMPORT = String.raw`if [ "$` + '{1:-}' + String.raw`" = saved ]; then
   shift
   IFS= read -r u; IFS= read -r PGPASSWORD; export PGPASSWORD
@@ -415,7 +426,8 @@ function inPlace(folders, all) {
 /** The commands of a plan, in its order. */
 function smartLines(steps, cold, sites, { folders = [], volumes = [], databases = [] }) {
   const lines = [];
-  const say = (text) => lines.push(`step ${shellQuote(text)}`);
+  // Cut short: a long list of names would take the script over the limit of one argument.
+  const say = (text) => lines.push(`step ${shellQuote(text.length > 300 ? `${text.slice(0, 300)}...` : text)}`);
   const call = (name, ...args) => lines.push([name, ...args.map(shellQuote)].join(' '));
   for (const step of steps) {
     say(step.text);
@@ -850,7 +862,8 @@ mysql_back() {
     elif command -v mysql >/dev/null 2>&1; then client=mysql
     else problem "Database not restored, the mysql client was not found: $3"; return 0; fi
   fi
-  sql "$dump" | sed -n 's/^CREATE DATABASE .*IF NOT EXISTS\*\/ \(` + BQ + String.raw`[^` + BQ + String.raw`]*` + BQ + String.raw`\).*/\1/p' >"$T/names"
+  # A backtick in a name is written twice.
+  sql "$dump" | sed -n 's/^CREATE DATABASE .*IF NOT EXISTS\*\/ \(` + BQ + String.raw`\([^` + BQ + String.raw`]\|` + BQ + BQ + String.raw`\)*` + BQ + String.raw`\) .*/\1/p' >"$T/names"
   full=''
   : >"$T/drops"
   while IFS= read -r n; do
@@ -860,8 +873,12 @@ mysql_back() {
       *) printf 'DROP DATABASE IF EXISTS %s;\n' "$n" >>"$T/drops" ;;
     esac
   done <"$T/names"
+  # A backup made for a login that saw nothing holds no database: that is never a good restore.
+  if [ ! -s "$T/names" ]; then problem "Database not restored, no database was found in the backup: $3"; return 0; fi
   # A dump of one database was made with the database's own user, and goes back the same way.
+  # That user may not write into others, so a dump of several goes back as root first.
   tries='user root'
+  [ "$(grep -c . "$T/names")" -le 1 ] || tries='root user'
   [ -z "$full" ] || tries=root
   as=''
   opt=''
@@ -889,12 +906,14 @@ mysql_back() {
   fi
   did=1
   rm -f -- "$T/cut"
-  { cat "$T/drops"; sql "$dump"; if [ -n "$full" ]; then printf '\nFLUSH PRIVILEGES;\n'; fi; } |
+  { cat "$T/drops"; sql "$dump" | u_no_system; } |
     my_run "$as" --force >/dev/null 2>"$T/err"
   rc=$?
   grep '^ERROR' "$T/err" | sed -e 's/\( at line [0-9]*\):.*/\1/' -e "$QUOTED" >"$T/errors"
   report "$3" "$rc"
   [ "$rc$count" != 00 ] || [ -e "$T/cut" ] || whole=1
+  # The data is back, whatever happens to the users: whole stays as it is.
+  users_back "$2" "$3"
 }
 
 # way is empty for the login as before, or tcp or socket for the saved one.
@@ -988,7 +1007,9 @@ export function applyScript(dir, order, marker) {
   const { sites = [], move = null, safety = false } = order;
   // Volumes of a safety backup that no container was running on.
   const cold = order.cold ?? [];
+  const replaceUsers = order.replaceUsers ?? [];
   const inplace = mode !== 'folder';
+  const users = inplace && databases.some(hasUsers);
   // With logins, loginData must be sent on stdin, and is read before stdin is closed.
   const logins = inplace && Boolean(order.logins);
   const lines = [
@@ -1013,6 +1034,7 @@ export function applyScript(dir, order, marker) {
   if (inplace) {
     lines.push(`MYSQL_IMPORT=${shellQuote(MYSQL_IMPORT)}`, `POSTGRES_IMPORT=${shellQuote(POSTGRES_IMPORT)}`);
     lines.push(`LOGIN=${shellQuote(login)}`, `STAMP=${shellQuote(stamp)}`, VOLUMES, DATABASES, REACHABLE);
+    if (users) lines.push(USERS_RESTORE_SH, ...replaceLines(replaceUsers));
     if (move || sites.length) lines.push(siteShell(shellQuote), system, siteRestoreShell());
     if (sites.length) {
       // Every site database is checked before the first change.
@@ -1030,7 +1052,7 @@ export function applyScript(dir, order, marker) {
         ...(safety ? ['echo 1 >"$D/safety"'] : []),
         ['move_apply', ...[move.name, move.hasDatabase ? '1' : '', name].map(shellQuote)].join(' '),
       );
-    } else if (mode === 'smart') lines.push(SMART, ...smartLines(order.plan.steps, cold, sites, order));
+    } else if (mode === 'smart') lines.push(SMART, ...(users ? ['u_had'] : []), ...smartLines(order.plan.steps, cold, sites, order));
     else {
       lines.push(...inPlace(folders, folders));
       volumes.forEach(({ name, path }, i) => {

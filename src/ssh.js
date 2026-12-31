@@ -186,6 +186,11 @@ export function asRoot(mode, script, password = '', data = '') {
   };
 }
 
+// Linux takes at most 128 KiB in one argument, and the server's shell gets a command as one.
+const MAX_COMMAND = 131_000;
+/** Whether a command from asRoot is too long for a server to run. */
+export const tooLong = ({ command }) => Buffer.byteLength(command) > MAX_COMMAND;
+
 const lost = () => new SshError('The connection to the server was lost before the command finished.', 'lost');
 
 /**

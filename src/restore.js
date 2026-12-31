@@ -3,6 +3,7 @@ import { AgeError } from './age.js';
 import { MissingError, RESTORING, candidatesOf, cleanFolder, readReport, savedSettings } from './backup.js';
 import { newBackupMarker } from './backup-script.js';
 import { GoogleError } from './google.js';
+import { replaceList } from './mysql-users.js';
 import { isDatabase, planItems, planRestore } from './restore-plan.js';
 import { neverPutBack, retryPlan } from './restore-retry.js';
 import {
@@ -18,7 +19,7 @@ import {
 } from './restore-script.js';
 import { cleanLogin, loginData } from './db-logins.js';
 import { movableSites, placeSites, valueFiles } from './restore-sites.js';
-import { SshError, asRoot, connect, detectSudo, run, stream, sudoPassword } from './ssh.js';
+import { SshError, asRoot, connect, detectSudo, run, stream, sudoPassword, tooLong } from './ssh.js';
 import { SITE_PREFIX, cleanSiteDatabase, validFolder } from './sites.js';
 
 const MAX_RUN_MS = 24 * 60 * 60 * 1000;
@@ -152,29 +153,36 @@ export function createRestores(context) {
   const hostKeyOf = (server) => (key) =>
     db.prepare('UPDATE servers SET host_key = ? WHERE id = ? AND host_key IS NULL').run(key, server.id);
 
-  /** What the server is like now. Reads only. */
-  async function readLive(conn, access) {
+  /** What the server is like now. Reads only. users: {databases, logins} to read user names too. */
+  async function readLive(conn, access, { databases = [], logins = [] } = {}) {
     const marker = newBackupMarker();
-    const result = await run(conn, asRoot(access, liveScript(marker), sudoPassword(conn)), {
+    const script = liveScript(marker, { databases, logins: logins.length > 0 });
+    // A saved login goes on stdin, never into a command line.
+    const data = logins.length ? loginData(marker, logins) : '';
+    const result = await run(conn, asRoot(access, script, sudoPassword(conn), data), {
       timeoutMs: 120_000,
       maxBytes: 4 * 1024 * 1024,
     });
-    const live = parseLive(result.stdout, marker, access);
+    const live = parseLive(result.stdout, marker, access, databases);
     if (!live) throw new RestoreError('The server could not be checked. Try again.');
     return live;
   }
 
-  /** Looks at the server in the background, for the plan on the restore page. */
-  function startCheck(serverId) {
+  /**
+   * Looks at the server in the background, for the plan on the restore page. databases: the MySQL
+   * ids of the backup whose user names the page needs.
+   */
+  function startCheck(serverId, databases = []) {
     const server = db.prepare('SELECT * FROM servers WHERE id = ?').get(serverId);
     if (closed || !server || checks.get(server.id)?.running) return;
-    const check = { seq: (checked += 1), running: true, live: null, error: null };
+    const check = { seq: (checked += 1), running: true, live: null, error: null, databases };
     checks.set(server.id, check);
     check.done = (async () => {
       let conn = null;
       try {
         conn = await connect(server, { crypto, onHostKey: hostKeyOf(server) });
-        check.live = await readLive(conn, await detectSudo(conn, server));
+        const logins = context.logins.forDatabases(server.id, databases);
+        check.live = await readLive(conn, await detectSudo(conn, server), { databases, logins });
       } catch (error) {
         check.error = closed ? RESTARTED : explain(error);
       } finally {
@@ -208,7 +216,7 @@ export function createRestores(context) {
    * only "smart" may put it on another one. retry is the id of a restore to try again: only then
    * does "smart" take a part of the backup.
    */
-  function startRestore(serverId, backupId, { items = {}, mode, targetFolder, from = serverId, safety = false, move: asked, retry = null } = {}) {
+  function startRestore(serverId, backupId, { items = {}, mode, targetFolder, from = serverId, safety = false, move: asked, retry = null, replaceUsers = [] } = {}) {
     if (closed) return { error: 'The app is stopping.' };
     const server = db.prepare('SELECT * FROM servers WHERE id = ?').get(serverId);
     if (!server) return { error: 'This server no longer exists.' };
@@ -258,6 +266,11 @@ export function createRestores(context) {
       chosen.volumes = [];
       chosen.databases = move.database ? [`${SITE_PREFIX}${move.name}`] : [];
     } else if (!(chosen.folders.length + chosen.volumes.length + chosen.databases.length)) return { error: NOTHING_TICKED };
+    // Database users on the server that the person ticked: only ones that this backup holds. A
+    // tick for a database that is not restored means nothing.
+    const ticked = Array.isArray(replaceUsers) ? replaceUsers.filter((u) => chosen.databases.includes(u?.database)) : replaceUsers;
+    const replaced = replaceList(backup.manifest ? JSON.parse(backup.manifest) : null, chosen.databases, ticked);
+    if (!replaced) return { error: 'An item in the form is not in this backup. Reload the page and try again.' };
     let target = move?.folder ?? null;
     if (mode === 'folder') {
       const { path, error } = cleanTarget(targetFolder);
@@ -285,6 +298,8 @@ export function createRestores(context) {
           JSON.stringify({
             ...chosen,
             ...(never && { never }),
+            // Names only, so that it can be seen later.
+            ...(replaced.length && { replaceUsers: replaced }),
             // Not the password: a retry asks for it again.
             ...(move && {
               move: {
@@ -316,7 +331,7 @@ export function createRestores(context) {
     };
     jobs.set(server.id, job);
     context.preflight?.drop(server.id);
-    runJob(job, server, backup, { mode, target, safety: safety && mode !== 'folder', move, ...chosen })
+    runJob(job, server, backup, { mode, target, safety: safety && mode !== 'folder', move, replaceUsers: replaced, ...chosen })
       .catch((error) => console.error(`Restore ${id} stopped: ${error.message}`))
       .finally(() => {
         if (jobs.get(job.serverId) === job) jobs.delete(job.serverId);
@@ -533,7 +548,7 @@ export function createRestores(context) {
         const plan = planRestore(manifest, order, live, { side: `/var/restore-${stamp}`, shared });
         problems.push(...plan.problems);
         notes.push(...plan.warnings, ...plan.notes);
-        order = { mode: 'smart', safety, plan, stamp, ...planItems(plan) };
+        order = { mode: 'smart', safety, plan, stamp, replaceUsers: order.replaceUsers, ...planItems(plan) };
         if (!(order.folders.length + order.volumes.length + order.databases.length)) {
           throw new RestoreError(['Nothing can be restored on this server.', ...plan.warnings].join(' '));
         }
@@ -568,6 +583,19 @@ export function createRestores(context) {
           logins,
         };
       }
+      // Checked before the safety backup and the upload: a script that the server cannot run
+      // would stop the restore halfway.
+      order.login = server.username;
+      // The longest folder that PREPARE can make, or near it.
+      const place = `/${'x'.repeat(200)}/.server-manager.xxxxxxxx`;
+      const marker = newBackupMarker();
+      const scripts = [
+        verifyScript(place, 1, order, marker),
+        applyScript(place, { ...order, safety, logins: true }, marker),
+      ];
+      if (scripts.some((script) => tooLong(asRoot(access, script, sudoPassword(conn))))) {
+        throw new RestoreError('There are too many or too long folders for one restore. Restore them by hand, a part at a time.');
+      }
       if (safety) {
         // It can take long, and it uses a connection of its own.
         conn.end();
@@ -582,7 +610,6 @@ export function createRestores(context) {
         check(job);
       }
       job.phase = 'send';
-      order.login = server.username;
       source = await backups.openPlain(backup);
       const size = backup.locked ? backup.plain_size : backup.size;
       // Until it is read, a failing source must not crash the app.
@@ -714,7 +741,7 @@ export function createRestores(context) {
     startRestore,
     retryOf,
     startCheck,
-    /** {seq, running, live, error, at, done} of the last look at this server, or null. */
+    /** {seq, running, live, error, at, done, databases} of the last look at this server, or null. */
     checkOf: (serverId) => checks.get(serverId) ?? null,
     removeServer,
     close,

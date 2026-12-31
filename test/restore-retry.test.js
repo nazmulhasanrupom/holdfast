@@ -344,7 +344,7 @@ describe('the retry page', () => {
     const whole = addRestore({ server: third, backupId: gone, finished: some({ folders: ['/srv/alpha', '/srv/beta'], databases: ['mysql:host'] }) });
     const failed = addRestore({ server: third, backupId: gone, state: 'failed' });
     let list = await listPage(third);
-    assert.match(list, /Everything came back, so there is nothing to retry/);
+    assert.match(list, /All files and data came back, so there is nothing to retry/);
     assert.ok(!list.includes(`retry=${whole}`) && list.includes(`retry=${failed}`));
     const response = await web.get(`${url(gone, third)}?retry=${whole}`);
     assert.equal(response.status, 303);

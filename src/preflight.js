@@ -123,17 +123,23 @@ function databaseLine(id, item, tested) {
     const todo = 'Check that the database runs and that its dump tool works on the server.';
     return problem(title, clean(tested.message), NO_DATABASE, todo, more);
   }
+  // No login can list the database users: a warning, the backup is still made.
+  const only = tested.own && `This login sees only its own database user. The backup saves only ${clean(tested.own)}.`;
+  const withUsers = (what) => (only ? `${what} ${only}` : what);
   if (tested.limited) {
     return warning(
       title,
-      'The login works, but it may not read all databases.',
+      withUsers('The login works, but it may not read all databases.'),
       'Databases that this user cannot see.',
       'Add a database login that may read everything, such as root.',
       { ...more, askLogin: true },
     );
   }
   // The saved login failed and another one worked.
-  if (tested.message) return warning(title, clean(tested.message), '', 'Change the saved login or remove it.', more);
+  if (tested.message) return warning(title, withUsers(clean(tested.message)), '', 'Change the saved login or remove it.', more);
+  if (only) {
+    return warning(title, withUsers(sourceText(tested.source)), 'Other database users.', 'Add the root login to save all database users.', more);
+  }
   return ok(title, sourceText(tested.source), more);
 }
 

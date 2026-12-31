@@ -1,0 +1,24 @@
+<%# The database users of a restore in place. parts: see usersOf in src/routes/restores.js. %>
+<% const old = parts.filter((part) => part.missing); %>
+<% const held = parts.filter((part) => !part.missing && part.users.length); %>
+<% if (old.length) { %>
+<p class="notice notice-error">This backup has no database users. Create them by hand. Databases: <%= old.map((part) => part.label).join(', ') %>.</p>
+<% } %>
+<% for (const part of held) { %>
+<fieldset class="checks">
+  <legend>Database users, <%= part.label %></legend>
+  <% if (part.own) { %><p class="hint">The backup holds only the database user that made it.</p><% } %>
+  <% for (const user of part.users) { %>
+    <% if (user.login && user.exists !== false) { %>
+    <p><%= user.name %> is kept, because Holdfast logs in with it.</p>
+    <% } else if (user.exists) { %>
+    <label><input type="checkbox" name="replace" value="<%= user.value %>"<% if (ticked.includes(user.value)) { %> checked<% } %>>Replace <%= user.name %> with the one from the backup</label>
+    <% } else { %>
+    <p><%= user.name %><% if (user.exists === false) { %> is not on the server, so it is made<% } %></p>
+    <% } %>
+  <% } %>
+</fieldset>
+<% } %>
+<% if (held.length) { %>
+<p class="hint">A database user that is on the server already is kept, with its password and rights of this server.<% if (held.some((part) => !part.looked)) { %> The users on this server were not looked at.<% } %></p>
+<% } %>

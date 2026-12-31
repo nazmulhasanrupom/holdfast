@@ -4,6 +4,7 @@ import { pipeline } from 'node:stream';
 import { createGunzip } from 'node:zlib';
 import { cleanFolder } from './backup.js';
 import { FOLDERS } from './discovery.js';
+import { savedUsers } from './mysql-users.js';
 import { SITE_NAME, validDatabase, validFolder } from './sites.js';
 
 export const NOT_BACKUP = 'This file is not a Holdfast backup.';
@@ -17,7 +18,7 @@ const MAX_NAME = 16 * 1024;
 const MAX_META = 4 * 1024 * 1024;
 const MAX_ITEMS = 500;
 const META = 'server-manager/';
-const META_FILES = new Set(['manifest.json', 'facts', 'items', 'containers', 'users']);
+const META_FILES = new Set(['manifest.json', 'facts', 'items', 'containers', 'users', 'dbusers']);
 const CONTAINER = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,254}$/;
 const DATABASE = /^((mysql|postgres):(host|docker:[A-Za-z0-9][A-Za-z0-9_.-]{0,254})|mysql:site:[a-z0-9][a-z0-9-]{0,59})$/;
 const SITE_DUMP = /^databases\/mysql-site-([a-z0-9][a-z0-9-]{0,59})\.sql$/;
@@ -116,6 +117,8 @@ function buildManifest(meta) {
     if (uid >= 1000 && uid <= 65533) users.push({ name: match[1], uid });
   }
 
+  const databaseUsers = savedUsers(meta.get('dbusers'));
+
   const sites = (Array.isArray(head.sites) ? head.sites : []).slice(0, MAX_ITEMS).flatMap((site) => {
     if (typeof site?.name !== 'string' || !SITE_NAME.test(site.name) || !['wordpress', 'typed'].includes(site.kind)) return [];
     const folder = site.folder ? validFolder(site.folder) : null;
@@ -142,6 +145,8 @@ function buildManifest(meta) {
     contents,
     containers,
     users,
+    // Names only, for the restore page.
+    ...(databaseUsers && { databaseUsers }),
     ...(head.safety === true && { safety: true }),
     // A part that Retry made: it holds only what the named backup does not.
     ...(typeof head.partOf === 'string' && UUID.test(head.partOf) && { partOf: head.partOf }),

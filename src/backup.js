@@ -14,7 +14,7 @@ import { GoogleError } from './google.js';
 import { inspectArchive } from './inspect.js';
 import { BUSY, EMPTY, retryPlan } from './retry.js';
 import { SITE_PREFIX, siteRows, siteSpec, siteSpecs } from './sites.js';
-import { SshError, asRoot, connect, detectSudo, shellQuote, stream, sudoPassword } from './ssh.js';
+import { SshError, asRoot, connect, detectSudo, shellQuote, stream, sudoPassword, tooLong } from './ssh.js';
 
 export const DISK_FOLDER = 'server-manager-backups';
 export const CHUNK = 8 * 1024 * 1024;
@@ -456,6 +456,7 @@ export function createBackups(context) {
         sudoPassword(conn),
         loginData(marker, logins),
       );
+      if (tooLong(command)) throw new BackupError('The list of folders is too long. Choose fewer or shorter ones.');
       const remote = await stream(conn, command);
       job.stop = () => {
         remote.abort();

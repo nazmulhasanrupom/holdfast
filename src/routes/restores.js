@@ -16,6 +16,19 @@ const label = (id) => {
 // A check older than this is made again when the page is opened. A failed one counts too.
 const CHECK_FRESH_MS = 5 * 60 * 1000;
 
+const hex = (text) => Buffer.from(text).toString('hex');
+const unhex = (text) => Buffer.from(text, 'hex').toString('utf8');
+
+/** A ticked database user of the form, as hex so that any name survives. Null fields match none. */
+const ticked = (value) => {
+  const found = /^([0-9a-f]*)\.([0-9a-f]*)\.([0-9a-f]*)$/.exec(value);
+  const [database, user, host] = found ? found.slice(1).map(unhex) : [];
+  return { database, user, host };
+};
+
+/** The MySQL ids of a backup that have saved users. */
+const usersIds = (backup) => Object.keys((backup.manifest && JSON.parse(backup.manifest).databaseUsers) || {});
+
 const defaultTarget = (date = new Date()) =>
   `/var/restore-${date.toISOString().slice(0, 16).replace('T', '-').replace(':', '')}`;
 
@@ -58,6 +71,30 @@ export function restoresRoutes(context) {
     return target;
   }
 
+  /**
+   * The database users of a restore in place of these databases onto target, by names only:
+   * [{label, missing}] for a database without saved users, else [{label, own, looked, users}].
+   * exists is null when the server was not looked at.
+   */
+  function usersOf(manifest, target, databases) {
+    const looked = restores.checkOf(target.id)?.live?.dbUsers ?? {};
+    return databases
+      .filter((id) => /^mysql:(host|docker:)/.test(id))
+      .map((id) => {
+        const saved = manifest?.databaseUsers?.[id];
+        if (!saved) return { label: label(id), missing: true };
+        const there = looked[id];
+        const login = context.logins.get(target.id, id)?.username;
+        const users = saved.accounts.map(({ user, host, kind }) => ({
+          name: kind === 'role' ? `the role '${user}'` : `'${user}'@'${host}'`,
+          value: [id, user, host].map(hex).join('.'),
+          login: user === login,
+          exists: there ? there.some((other) => other.user === user && other.host.toLowerCase() === host.toLowerCase()) : null,
+        }));
+        return { label: label(id), missing: false, own: saved.scope === 'own', looked: Boolean(there), users };
+      });
+  }
+
   /** The form of a retry: only what is left is ticked. */
   const retryForm = (plan) => ({
     folder: plan.items.folders,
@@ -67,6 +104,7 @@ export function restoresRoutes(context) {
     target: plan.mode === 'folder' ? newTarget(plan) : defaultTarget(),
     confirm: '',
     safety: true,
+    replace: [],
   });
 
   /** The fields of a move as they were, apart from the password. */
@@ -157,6 +195,9 @@ export function restoresRoutes(context) {
       // A typed password is never sent back.
       move: move ?? { source: '', site: '', folder: '', login: 'config', database: '', host: '', username: '', confirm: '' },
       guessed: items.guessed,
+      smartUsers: usersOf(manifest, to, planned.databases),
+      // By hand, only the server of the backup can be restored in place.
+      handUsers: usersOf(manifest, server, offered.databases),
       groups: [
         ['Folders', 'folder', offered.folders.map((f) => ({ value: f.name, label: f.path === f.name ? f.name : `${f.name} (${f.path})` }))],
         ['Docker volumes', 'volume', offered.volumes.map((v) => ({ value: v.name, label: v.name }))],
@@ -171,6 +212,7 @@ export function restoresRoutes(context) {
         target: defaultTarget(),
         confirm: '',
         safety: true,
+        replace: [],
       },
     });
   }
@@ -199,10 +241,12 @@ export function restoresRoutes(context) {
       }
       if (req.query.check !== '1') {
         const last = restores.checkOf(to.id);
-        if (!last || (!last.running && Date.now() - last.at >= CHECK_FRESH_MS)) restores.startCheck(to.id);
+        const wanted = usersIds(backup);
+        const stale = last && !last.running && (Date.now() - last.at >= CHECK_FRESH_MS || !wanted.every((id) => last.databases.includes(id)));
+        if (!last || stale) restores.startCheck(to.id, wanted);
         return page(res, 200, server, backup, { to, ...shown });
       }
-      restores.startCheck(to.id);
+      restores.startCheck(to.id, usersIds(backup));
       // Without check=1, so that a reload does not look again.
       res.redirect(303, `${address(server, backup)}?to=${to.id}${asked}`);
     }),
@@ -239,6 +283,7 @@ export function restoresRoutes(context) {
         target: smart ? defaultTarget() : String(body.target ?? ''),
         confirm: String(body.confirm ?? ''),
         safety: body.safety === 'on',
+        replace: list(body.replace),
       };
       const refuse = (error, status = 400) => page(res, status, server, backup, { error, form, to, retry: retry?.view });
       if (!['smart', 'inplace', 'folder'].includes(body.mode)) return refuse('Choose where to restore to.');
@@ -257,6 +302,7 @@ export function restoresRoutes(context) {
         targetFolder: form.target,
         from: server.id,
         safety: form.safety,
+        replaceUsers: form.mode === 'folder' ? [] : form.replace.map(ticked),
         retry: retry?.id ?? null,
       });
       if (error) return refuse(error, error === RESTORING || error === BACKUP_RUNNING ? 409 : 400);

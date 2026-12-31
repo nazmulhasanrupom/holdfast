@@ -177,6 +177,22 @@ You can pick another server under "Restore to server".
 Make a fresh backup first. Restoring `/etc` onto a different machine can break its network or login.
 On shared hosting only sites are restored: see [Shared hosting](#shared-hosting-siteground).
 
+### Database users
+
+A backup of a whole MySQL or MariaDB saves its database users beside the dump, with their rights
+and password hashes, so the same passwords work after a restore. A restore in place puts them back
+and checks them. A missing user or right makes it "Partly done", with the name in "Details".
+
+- Never saved, changed or restored: `root`, `mysql`, `mariadb.sys`, `mysql.sys`, `mysql.session`,
+  `mysql.infoschema`, `debian-sys-maint`, `healthcheck`, `PUBLIC` and anonymous users.
+- A user that is on the server already is kept, with its password and rights there. To replace it,
+  tick it on the restore page. The user that Holdfast logs in with is always kept.
+- A restore of some databases brings only the users with rights on them.
+- A login that cannot read the user list saves only its own user. "Backup check" says so.
+  Add the root login to save all of them.
+- Older backups hold no database users. The data comes back, and you create the users by hand.
+- Other contents of the `mysql` database are not restored, such as time zone tables.
+
 ### Retry a restore
 
 A failed or partly done restore has a Retry button in the list of restores.

@@ -78,8 +78,18 @@ export async function testDatabase(conn, access, databaseId, login = null, site 
   const problem = said.find((line) => line.startsWith('problem '));
   if (tested?.[1] === '0' && !problem) {
     const source = tested[2];
+    // No login could list the database users: only this one would be saved.
+    const own = said.map((line) => /^own h([0-9A-F]*) h([0-9A-F]*)$/.exec(line)).find(Boolean);
+    const text = (hex) => Buffer.from(hex, 'hex').toString('utf8').replace(/\p{Cc}/gu, ' ').slice(0, 128);
     const message = login && source !== 'saved' ? `The saved login did not work. Holdfast used ${source}.` : '';
-    return { ok: true, needsLogin: false, source, message, ...(said.includes('limited') && { limited: true }) };
+    return {
+      ok: true,
+      needsLogin: false,
+      source,
+      message,
+      ...(said.includes('limited') && { limited: true }),
+      ...(own && { own: `'${text(own[1])}'@'${text(own[2])}'` }),
+    };
   }
   const message = problem
     ? problem.slice(8).replace(/^Database dump failed \([^)]*\): /, '')
